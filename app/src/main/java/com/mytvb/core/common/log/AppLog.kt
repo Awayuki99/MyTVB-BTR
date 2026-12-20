@@ -1,5 +1,6 @@
 package com.mytvb.core.common.log
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
@@ -18,6 +19,8 @@ object AppLog {
     private const val LEGACY_CRASH_LOG_FILE = "debug.txt"
     private const val CRASH_LOG_DIR = "crash_logs"
     private const val CRASH_LOG_PREFIX = "logs_crash_"
+    // 卡死取证文件标记（logs_crash_freeze_<stamp>.log），同 crash 前缀以便局域网日志页列出
+    private const val FREEZE_LOG_MARKER = "freeze_"
     private const val CRASH_LOG_SUFFIX = ".log"
     private const val CRASH_LOG_MAX_COUNT = 10
     private const val LOGCAT_TAIL_LINES = 2000
@@ -87,6 +90,60 @@ object AppLog {
         }
     }
 
+    private data class MemorySummary(
+        val totalRamMb: Long,
+        val availRamMb: Long,
+        val lowMem: Boolean,
+        val maxHeapMb: Long
+    )
+
+    private fun readMemorySummary(context: Context?): MemorySummary {
+        val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        var totalRamMb = -1L
+        var availRamMb = -1L
+        var lowMem = false
+        if (context != null) {
+            runCatching {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                if (am != null) {
+                    val info = ActivityManager.MemoryInfo()
+                    am.getMemoryInfo(info)
+                    totalRamMb = info.totalMem / (1024L * 1024L)
+                    availRamMb = info.availMem / (1024L * 1024L)
+                    lowMem = info.lowMemory
+                }
+            }
+        }
+        return MemorySummary(
+            totalRamMb = totalRamMb,
+            availRamMb = availRamMb,
+            lowMem = lowMem,
+            maxHeapMb = maxHeapMb
+        )
+    }
+
+    fun buildDeviceHeader(context: Context? = appContext): String {
+        val mem = readMemorySummary(context)
+        return buildString {
+            append("=== DEVICE ===\n")
+            append("App: ${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n")
+            append("Device: ${Build.MANUFACTURER} ${Build.MODEL}\n")
+            append("Android: API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})\n")
+            append("Memory: totalRam=${mem.totalRamMb}MB availRam=${mem.availRamMb}MB lowMem=${mem.lowMem} maxHeap=${mem.maxHeapMb}MB")
+        }
+    }
+
+    private fun logSessionStart(context: Context? = appContext) {
+        if (!isEnabled) return
+        val mem = readMemorySummary(context)
+        i(
+            "AppLog",
+            "session start app=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) " +
+                "device=${Build.MANUFACTURER} ${Build.MODEL} api=${Build.VERSION.SDK_INT} " +
+                "ram=${mem.totalRamMb}MB maxHeap=${mem.maxHeapMb}MB"
+        )
+    }
+
     fun init(context: Context) {
         appContext = context.applicationContext
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -94,6 +151,10 @@ object AppLog {
         isEnabled = prefs.getBoolean(KEY_ENABLED, BuildConfig.DEBUG)
         crashLogDir = File(context.filesDir, CRASH_LOG_DIR)
         installCrashHandler()
+        if (isEnabled) {
+            logSessionStart(appContext)
+        }
+        MainThreadFreezeGuard.syncEnabled()
     }
 
     fun setEnabled(enabled: Boolean) {
@@ -101,6 +162,11 @@ object AppLog {
         if (::prefs.isInitialized) {
             prefs.edit().putBoolean(KEY_ENABLED, enabled).apply()
         }
+        if (enabled) {
+            logSessionStart(appContext)
+        }
+        MainThreadJankMonitor.syncEnabled()
+        MainThreadFreezeGuard.syncEnabled()
     }
 
     /** 崩溃日志文件列表（mtime 降序），含旧版 debug.txt 兼容项。 */
@@ -117,7 +183,9 @@ object AppLog {
 
     /** 读取最近一份崩溃日志（兼容旧版 debug.txt）。 */
     fun getCrashLog(): String? {
-        getCrashLogFiles().firstOrNull()?.let { newest ->
+        // 卡死取证文件独立成档（MainThreadFreezeGuard）：不并入导出文本的 CRASH LOG 段，
+        // 否则导出快照时会把整份堆栈报告在导出里再重复一份
+        getCrashLogFiles().firstOrNull { !it.name.contains(FREEZE_LOG_MARKER) }?.let { newest ->
             return runCatching { newest.readText() }.getOrNull()
         }
         return null
@@ -173,9 +241,13 @@ object AppLog {
     }
 
     /** 内存缓冲 + 崩溃日志合成的纯文本（导出/快照共用格式）。 */
-    fun formatLogsAsText(): String {
+    fun formatLogsAsText(includeDeviceHeader: Boolean = true): String {
         val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
         val sb = StringBuilder()
+        if (includeDeviceHeader) {
+            sb.appendLine(buildDeviceHeader())
+            sb.appendLine()
+        }
         for (entry in LogBuffer.getLogs()) {
             val level = LogEntry.LEVEL_LABELS[entry.level] ?: "?"
             val time = timeFormat.format(entry.timestamp)
@@ -205,7 +277,7 @@ object AppLog {
         val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
         val time = timeFormat.format(System.currentTimeMillis())
         val stackTrace = Log.getStackTraceString(throwable)
-        val logBufferText = formatLogsAsText()
+        val logBufferText = formatLogsAsText(includeDeviceHeader = false)
         val content = buildString {
             append("=== CRASH ===\n")
             append("Time: $time\n")
@@ -214,10 +286,9 @@ object AppLog {
             append("Stack:\n")
             append(stackTrace)
             append("\n")
-            append("\n=== DEVICE ===\n")
-            append("App: ${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n")
-            append("Device: ${Build.MANUFACTURER} ${Build.MODEL}\n")
-            append("Android: API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})\n")
+            append("\n")
+            append(buildDeviceHeader())
+            append("\n")
             if (logBufferText.isNotBlank()) {
                 append("\n=== APP LOG (${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(System.currentTimeMillis())}) ===\n")
                 append(logBufferText)
@@ -231,7 +302,43 @@ object AppLog {
         if (!crashLogDir.exists()) crashLogDir.mkdirs()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
             .format(System.currentTimeMillis())
-        val file = File(crashLogDir, "$CRASH_LOG_PREFIX$stamp$CRASH_LOG_SUFFIX")
+        writeCrashFile("$CRASH_LOG_PREFIX$stamp$CRASH_LOG_SUFFIX", content)
+    }
+
+    /**
+     * 主线程卡死自动取证落盘（issue #194）：MainThreadFreezeGuard 判定主线程失去
+     * 响应后由后台线程调用。文件名带 [FREEZE_LOG_MARKER]、同 crash 前缀——局域网
+     * 日志页无需改动即可列出；不进 getCrashLog() 的导出拼接。正文 = 卡死描述与
+     * 全线程堆栈（调用方提供）+ 设备头 + 内存日志 + logcat 尾部，结构对齐 writeCrashLog。
+     */
+    fun writeFreezeReport(freezeDetail: String) {
+        if (!::crashLogDir.isInitialized) return
+        val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        val content = buildString {
+            append(freezeDetail)
+            append("\n\n")
+            append(buildDeviceHeader())
+            append("\n")
+            val logBufferText = formatLogsAsText(includeDeviceHeader = false)
+            if (logBufferText.isNotBlank()) {
+                append("\n=== APP LOG (${timeFormat.format(System.currentTimeMillis())}) ===\n")
+                append(logBufferText)
+            }
+            val logcatTail = captureLogcatTail()
+            if (logcatTail.isNotBlank()) {
+                append("\n=== LOGCAT TAIL (last $LOGCAT_TAIL_LINES lines) ===\n")
+                append(logcatTail)
+            }
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
+            .format(System.currentTimeMillis())
+        writeCrashFile("$CRASH_LOG_PREFIX$FREEZE_LOG_MARKER$stamp$CRASH_LOG_SUFFIX", content)
+    }
+
+    /** crash_logs 目录写文件公共尾（UTF-8 BOM + 轮转），崩溃与卡死取证共用。 */
+    private fun writeCrashFile(fileName: String, content: String) {
+        if (!crashLogDir.exists()) crashLogDir.mkdirs()
+        val file = File(crashLogDir, fileName)
         // 与旧版一致写 UTF-8 BOM，保证 Windows 端打开不乱码
         file.outputStream().buffered().use { out ->
             out.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
@@ -340,5 +447,21 @@ object AppLog {
         if (!isEnabled) return
         logToBuffer(LogEntry.LEVEL_VERBOSE, tag, message)
         if (BuildConfig.DEBUG) runCatching { Log.v(tag, message) }
+    }
+
+    inline fun v(tag: String, message: () -> String) {
+        if (isEnabled) v(tag, message())
+    }
+
+    inline fun d(tag: String, message: () -> String) {
+        if (isEnabled) d(tag, message())
+    }
+
+    inline fun i(tag: String, message: () -> String) {
+        if (isEnabled) i(tag, message())
+    }
+
+    inline fun w(tag: String, message: () -> String) {
+        if (isEnabled) w(tag, message())
     }
 }

@@ -48,13 +48,20 @@ internal class SeamlessDashMediaSourceFactory(
         val requests = BtrDashRequests()
         BtrPlaybackClock.bind(mpdUri.toString(), requests.clock)
 
-        fun routeFactoryFor(urls: List<String>): DataSource.Factory {
+        fun routeFactoryFor(urls: List<String>, bitrateBps: Long, isVideoStream: Boolean): DataSource.Factory {
+            // 候选顺序直接沿用目录里的结果：buildSeamlessCatalog 刚按最新画像排过，且与本函数
+            // 在同一协程内紧邻执行，画像不会变。此前这里对每个档位再排一次，十几个档位
+            // 重复排十几遍，是点击到 prepare 之间那段盲区里最贵的一部分。需要吃到新画像的
+            // 重建路径（rebuildPlayback）会重新走 buildSeamlessCatalog，语义不丢。
             val candidates = urls
                 .map(urlNormalizer)
                 .filter { it.isNotBlank() }
                 .distinct()
+            if (candidates.isEmpty()) return baseDataSourceFactory
             val state = VideoPlayerCdnFailoverState(
                 candidates = candidates.map(Uri::parse),
+                streamBitrateBps = bitrateBps,
+                isVideoStream = isVideoStream,
                 mode = { BtrSettingsStore.load().mode },
                 candidateProvider = { BtrCdnResolver.expand(candidates.first(), candidates.drop(1)).map(Uri::parse) }
             )
@@ -65,11 +72,13 @@ internal class SeamlessDashMediaSourceFactory(
 
         catalog.options.forEach { option ->
             val urls = listOf(option.representation.baseUrl) + option.representation.backupUrls
-            routeFactories[canonicalUriKey(option.representation.baseUrl)] = routeFactoryFor(urls)
+            routeFactories[canonicalUriKey(option.representation.baseUrl)] =
+                routeFactoryFor(urls, option.representation.bandwidth, isVideoStream = true)
         }
         catalog.audioRepresentation?.let { audio ->
             val urls = listOf(audio.baseUrl) + audio.backupUrls
-            routeFactories[canonicalUriKey(audio.baseUrl)] = routeFactoryFor(urls)
+            routeFactories[canonicalUriKey(audio.baseUrl)] =
+                routeFactoryFor(urls, audio.bandwidth, isVideoStream = false)
         }
 
         val routedFactory = SeamlessDataSourceFactory(

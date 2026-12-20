@@ -1,5 +1,7 @@
 package com.mytvb.ui.adapter
 
+import com.mytvb.core.ui.video.resolveThemedTextColor
+
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.Drawable
@@ -23,7 +25,7 @@ import com.mytvb.databinding.CellEpisodeBinding
 import com.mytvb.model.episode.EpisodeModel
 import com.mytvb.core.ui.image.ImageLoader
 import com.mytvb.core.ui.system.ScreenUtils
-import pl.droidsonroids.gif.GifDrawable
+import com.mytvb.core.ui.view.PlayingEqualizerDrawable
 
 class EpisodeAdapter(
     private val onEpisodeClick: (EpisodeModel) -> Unit,
@@ -138,10 +140,10 @@ class EpisodeAdapter(
         // 布局默认文字色（含 state），退出"当前集"态时还原
         private val defaultTitleColors = binding.textTitle.textColors
         private val defaultPositionColors = binding.textPosition.textColors
-        private var playingDrawable: GifDrawable? = null
+        private var playingDrawable: PlayingEqualizerDrawable? = null
         private val playingAnimCallback = object : Drawable.Callback {
             override fun invalidateDrawable(d: Drawable) {
-                // GIF 每推进一帧回调这里，驱动 TextView 重绘下一帧
+                // 每帧推进回调这里，驱动 TextView 重绘下一帧
                 binding.textTitle.invalidate()
             }
 
@@ -228,7 +230,7 @@ class EpisodeAdapter(
                 }
                 return
             }
-            val accentColor = ContextCompat.getColor(binding.root.context, R.color.colorAccent)
+            val accentColor = resolveThemedTextColor(binding.root.context, androidx.appcompat.R.attr.colorAccent, 0xFFBB86FC.toInt())
             binding.textTitle.setTextColor(accentColor)
             binding.textPosition.setTextColor(accentColor)
             if (longTitle.isBlank()) {
@@ -237,31 +239,27 @@ class EpisodeAdapter(
                 return
             }
             binding.textTitle.visibility = View.VISIBLE
-            val drawable = ensurePlayingDrawable()
-            if (drawable != null) {
-                val iconSize = binding.root.resources.getDimensionPixelSize(R.dimen.px26)
-                drawable.setBounds(0, 0, iconSize, iconSize)
-                drawable.stop()
-                drawable.start()
-                // 首字符占位画动图，第二个空格做图标与文字的间距
-                val spannable = SpannableStringBuilder("  ")
-                spannable.setSpan(
-                    ImageSpan(drawable, ImageSpan.ALIGN_CENTER),
-                    0, 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                spannable.append(longTitle)
-                binding.textTitle.text = spannable
-            } else {
-                // GIF 解码失败退化成纯高亮文字
-                binding.textTitle.text = longTitle
-            }
+            val drawable = ensurePlayingDrawable(accentColor)
+            val iconSize = binding.root.resources.getDimensionPixelSize(R.dimen.px26)
+            drawable.setBounds(0, 0, iconSize, iconSize)
+            drawable.stop()
+            drawable.start()
+            // 首字符占位画动效，第二个空格做图标与文字的间距
+            val spannable = SpannableStringBuilder("  ")
+            spannable.setSpan(
+                ImageSpan(drawable, ImageSpan.ALIGN_CENTER),
+                0, 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            spannable.append(longTitle)
+            binding.textTitle.text = spannable
         }
 
-        private fun ensurePlayingDrawable(): GifDrawable? {
-            playingDrawable?.let { return it }
-            val drawable = runCatching {
-                GifDrawable(binding.root.resources, R.drawable.playing)
-            }.getOrNull() ?: return null
+        private fun ensurePlayingDrawable(color: Int): PlayingEqualizerDrawable {
+            playingDrawable?.let {
+                it.setColor(color)
+                return it
+            }
+            val drawable = PlayingEqualizerDrawable(color)
             drawable.callback = playingAnimCallback
             playingDrawable = drawable
             return drawable
@@ -288,7 +286,12 @@ class EpisodeAdapter(
 
         private fun applyDetailCardWidth(view: View) {
             val layoutParams = view.layoutParams ?: return
-            val targetWidth = ScreenUtils.getScreenWidth(view.context) / 5
+            val screenW = ScreenUtils.getScreenWidth(view.context)
+            val targetWidth = if (view.resources.displayMetrics.widthPixels < view.resources.displayMetrics.heightPixels) {
+                (screenW * 0.44f).toInt()
+            } else {
+                screenW / 5
+            }
             if (layoutParams.width != targetWidth) {
                 layoutParams.width = targetWidth
                 view.layoutParams = layoutParams

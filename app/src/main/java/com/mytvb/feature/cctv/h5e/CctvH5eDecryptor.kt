@@ -36,6 +36,24 @@ object CctvH5eDecryptor {
     /** 切台/停止时取消进行中的解密（解密线程尽快返回）。 */
     external fun cancelPendingDecrypts()
 
-    /** 释放本线程的 wasm 上下文（播放线程退出时调用）。 */
+    /**
+     * 释放**调用线程**的 wasm 上下文。
+     *
+     * 运行时状态是 `__thread`、线性内存是 `calloc`（开播时撑到 96MB 上限），
+     * 所以只有「在这条线程上调用」才有效——在主线程调是空操作。跑解密的线程
+     * （media3 加载线程、预取器的 IO 线程）由各自框架管理，项目里拿不到它们的
+     * 退出时机，因此原生侧另有 pthread key 析构兜底（线程退出时自动释放）；
+     * 预取器则在每个解密任务结束后主动调用本方法，避免常驻线程池留住上下文。
+     */
     external fun releaseThreadContext()
+
+    /**
+     * 最近一次解密返回 null 的原生侧原因（trap 阶段 / 未加密拒收 / init 失败点）。
+     *
+     * 原因是 `__thread` 的：只在**同一条线程**上、紧接着那次失败的调用后读取才有
+     * 意义（[CctvH5eDataSource.open] 的调用链正好满足）；成功或本线程未解密过则
+     * 返回 null。native 的 LOGE/LOGW 只进 logcat，release 用户导出的 AppLog 快照
+     * 拿不到，issue#132 二次反馈的三连「解密返回空」因此无法区分具体路径。
+     */
+    external fun lastDecryptFailureReason(): String?
 }

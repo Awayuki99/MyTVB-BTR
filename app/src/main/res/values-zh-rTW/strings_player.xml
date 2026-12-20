@@ -23,9 +23,12 @@
     <string name="player_risk_control_hint">帳號被風控了，請到設定中完成驗證</string>
     <string name="player_minor_protection_blocked">青少年模式已攔截該影片</string>
 
+    <!-- 播放器：充電專屬提示（issue#152） -->
+    <string name="player_charge_exclusive_hint">充電專屬影片，充電後可觀看完整內容</string>
+    <string name="player_charge_ended_hint">試看結束，充電後可繼續觀看</string>
+
     <!-- 播放器：推薦/連播/選集 -->
     <string name="player_loading_recommendations">載入推薦中...</string>
-    <string name="player_no_recommendation">該影片無推薦</string>
     <string name="player_repeat_mode_one">單集循環</string>
     <string name="player_repeat_mode_all">順序播放</string>
     <string name="player_no_episodes_toast">目前暫無可選分集</string>
@@ -44,6 +47,11 @@
     <!-- 播放器：空降助手（跳過片段） -->
     <string name="player_skip_segment_toast_format">已跳過：%1$s</string>
     <string name="player_mute_segment_toast_format">已靜音：%1$s</string>
+    <!-- 網路性卡頓提示（issue#114 判據命中）：只提示不換線，降畫質交用戶決定 -->
+    <string name="player_network_stall_hint">網路卡頓，建議降低畫質</string>
+    <!-- 視訊解碼器停擺（幀心跳判定）：重建解碼器 / 重建配額用盡只提示 -->
+    <string name="player_frame_stall_recovering">畫面卡住，正在自動恢復</string>
+    <string name="player_frame_stall_give_up">畫面反覆卡住，請切換編碼或重新進入播放</string>
     <string name="player_sponsor_category_sponsor">贊助/業配</string>
     <string name="player_sponsor_category_intro">過場/開場動畫</string>
     <!-- 官方片頭片尾（pgc playurl clip_info_list） -->
@@ -114,6 +122,7 @@
     <string name="player_comment_loading">載入中…</string>
     <string name="player_comment_empty">暫無評論</string>
     <string name="player_comment_load_failed">評論載入失敗</string>
+    <string name="player_comment_rate_limited">評論請求過快，稍後自動重試</string>
     <string name="player_comment_thread_empty">暫無回覆</string>
     <string name="player_comment_thread_title">評論詳情</string>
     <string name="player_comment_thread_section">相關回覆</string>

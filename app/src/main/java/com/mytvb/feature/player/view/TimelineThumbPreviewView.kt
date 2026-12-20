@@ -9,6 +9,7 @@ import android.widget.FrameLayout
 import androidx.appcompat.widget.AppCompatImageView
 import androidx.collection.LruCache
 import com.mytvb.R
+import com.mytvb.core.common.log.AppLog
 import com.mytvb.core.ui.image.ImageLoader
 import com.mytvb.core.ui.image.SimpleDisposable
 import com.mytvb.model.player.VideoSnapshotData
@@ -68,8 +69,22 @@ class TimelineThumbPreviewView @JvmOverloads constructor(
         }
         latestPositionMs = positionMs
         positionToTrack(trackBounds, positionMs, durationMs)
-        // 帧未就绪时先保持 INVISIBLE（黑底空窗不露脸），帧到达后再转 VISIBLE
-        visibility = if (previewImage.drawable != null) View.VISIBLE else View.INVISIBLE
+        // 旧帧可能是上一次快进落点的画面（hideAfter 500ms 内连按不会清），不能先露脸：
+        // 只有当前已显示的帧就是目标帧才保持可见，否则先转 INVISIBLE（黑底空窗不露脸），
+        // 由 requestFrame 的同步裁剪命中、或下载回调里的 applyLatestFrame 再转 VISIBLE。
+        val targetFrameKey = data.resolveFrame(positionMs)?.cacheKey
+        val frameMatches = targetFrameKey != null && targetFrameKey == currentFrameKey
+        visibility = if (frameMatches) {
+            View.VISIBLE
+        } else {
+            View.INVISIBLE
+        }
+        if (!frameMatches) {
+            AppLog.d(
+                "SeekHead",
+                "thumb_hold pos=${positionMs}ms target=$targetFrameKey current=$currentFrameKey"
+            )
+        }
         requestFrame(data, positionMs)
     }
 
@@ -131,6 +146,7 @@ class TimelineThumbPreviewView @JvmOverloads constructor(
         currentFrameKey = frame.cacheKey
         previewImage.setImageBitmap(cropFrameBitmap(sprite, frame))
         if (visibility != View.VISIBLE) visibility = View.VISIBLE
+        AppLog.d("SeekHead", "thumb_show pos=$latestPositionMs key=${frame.cacheKey}")
         return true
     }
 
@@ -142,6 +158,9 @@ class TimelineThumbPreviewView @JvmOverloads constructor(
             context = context,
             url = url,
             applyBilibiliHeaders = true,
+            // 雪碧图是 jpg 视频帧截图（不透明），RGB_565 单张减半内存（整张 1600×900 约 5.5MB→2.8MB）；
+            // decodeMaxSide 保持 0：裁帧按原始像素坐标，采样会错位
+            rgb565 = true,
             onSuccess = { sprite ->
                 if (token != requestToken) return@loadBitmap
                 spriteCache.put(url, sprite)
@@ -174,6 +193,8 @@ class TimelineThumbPreviewView @JvmOverloads constructor(
                 context = context,
                 url = normalized,
                 applyBilibiliHeaders = true,
+                // 与 fetchSprite 同款：jpg 雪碧图 RGB_565，不采样（裁帧坐标）
+                rgb565 = true,
                 onSuccess = { sprite ->
                     if (snapshot === data) spriteCache.put(normalized, sprite)
                 },

@@ -22,20 +22,35 @@ import com.mytvb.core.ui.focus.tv.TvFocusStrategy
 import com.mytvb.core.ui.focus.isDescendantOf
 import com.mytvb.core.ui.focus.tv.TvFocusableAdapter
 import com.mytvb.core.ui.focus.tv.TvListFocusController
+import com.google.android.material.tabs.TabLayout
+import com.mytvb.core.ui.navigation.TabBarView
 import com.mytvb.core.ui.refresh.SwipeRefreshHelper
 
 abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>() {
 
     companion object {
+        private var sharedVideoPoolCreated = false
+
         /**
          * 推荐/热门/分区/历史多个 Tab 共用同一个 ViewHolder 池，TV 上首屏就有 8~12 张卡片，
-         * 加上 Tab 切换，原来的 20 个 slot 很容易被挤爆。一旦溢出就要重新创建
-         * 视频卡 ViewHolder，首屏会有明显的"卡片逐个出现"。这里调大到 60 个。
+         * 一旦溢出就要重新创建视频卡 ViewHolder，首屏会有明显的"卡片逐个出现"。
+         * 共享池只允许固定 viewType 的 Adapter 挂入（桶才能跨实例命中）；单桶上限
+         * 由 VideoRecyclerViewTuning 统一收敛。仅挂主视频卡（VideoAdapter /
+         * HistoryVideoAdapter / FavoriteHistoryAdapter / DynamicVideoAdapter /
+         * LiveRoomAdapter 等）；自增 viewType 的 Adapter（SearchItemAdapter /
+         * HomeLaneAdapter / StaffMemberAdapter）必须走各自私有池。
          */
-        val sharedVideoPool by lazy {
-            RecyclerView.RecycledViewPool().apply {
-                setMaxRecycledViews(0, 60)
-            }
+        val sharedVideoPool: RecyclerView.RecycledViewPool by lazy {
+            RecyclerView.RecycledViewPool().also { sharedVideoPoolCreated = true }
+        }
+
+        /**
+         * 低内存兜底：清空跨页共享池（只清缓存视图，正在使用的 holder 不受影响）。
+         * 池尚未初始化时直接返回，不为此触发 lazy 创建。须在主线程调用。
+         */
+        fun clearSharedVideoPool() {
+            if (!sharedVideoPoolCreated) return
+            sharedVideoPool.clear()
         }
     }
 
@@ -55,6 +70,14 @@ abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>()
     protected open val enableTvListFocusController: Boolean = false
     protected open val initialViewHolderPrewarmCount: Int = 0
     protected open val initialViewHolderPrewarmPlan: RecyclerViewPoolPrewarmer.Plan? = null
+
+    /**
+     * 是否把本页列表挂入跨页共享 [sharedVideoPool]。只有固定 viewType 的主视频卡
+     * Adapter（跨实例同桶可复用）才允许开启；自增 viewType / 不跨页复用的 Adapter
+     * （如 HomeLaneAdapter）覆写为 false，走 RecyclerView 私有池随页面销毁释放，
+     * 防止向共享池塞永不命中的孤儿桶。
+     */
+    protected open val useSharedVideoPool: Boolean = true
 
     /**
      * 非当前 tab 页（宿主 ViewPager2 首帧后批量创建的空壳页）跳过 ViewHolder 预热：
@@ -93,7 +116,11 @@ abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>()
         val rvForTuning = recyclerView
         val adapterForTuning = adapter
         if (rvForTuning != null && adapterForTuning != null) {
-            VideoRecyclerViewTuning.apply(rvForTuning, adapterForTuning)
+            VideoRecyclerViewTuning.apply(
+                rvForTuning,
+                adapterForTuning,
+                recycledViewPool = if (useSharedVideoPool) BaseListFragment.sharedVideoPool else null
+            )
         }
         adapter?.registerAdapterDataObserver(restoreObserver)
         layoutManager = createLayoutManager()
@@ -183,6 +210,9 @@ abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>()
     override fun onResume() {
         super.onResume()
         val controller = tvFocusController ?: return
+        // 焦点位于顶部 TabLayout 或左侧 TabBarView 内时，说明用户正在导航栏切页（含焦点自动切换），
+        // 绝不把焦点强拉回列表卡片；从播放器返回等非导航栏场景仍正常走恢复逻辑。
+        if (isFocusInsideNavigationBar()) return
         // 从播放器等外部页面返回：用 restoreFocusAfterReturn 强制拉回捕获锚点，
         // 并以 hasFocusInList 轮询确认真实焦点落点（覆盖转场动画窗口），避免焦点停在
         // 返回按钮或彻底丢失。无锚点/重试耗尽时退回 ensureValidFocus 既有逻辑。
@@ -194,6 +224,17 @@ abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>()
                 tvFocusController?.ensureValidFocus("resume", allowWhenFocusOutside = false)
             }
         )
+    }
+
+    private fun isFocusInsideNavigationBar(): Boolean {
+        val focused = activity?.currentFocus ?: return false
+        if (!focused.isShown) return false
+        var current: Any? = focused
+        while (current is View) {
+            if (current is TabLayout || current is TabBarView) return true
+            current = current.parent
+        }
+        return false
     }
 
     private fun setupSwipeRefresh() {
@@ -446,6 +487,8 @@ abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>()
         tvFocusController?.release()
         tvFocusController = null
         adapter?.unregisterAdapterDataObserver(restoreObserver)
+        recyclerView?.adapter = null
+        recyclerView?.layoutManager = null
         adapter?.clear()
         adapter = null
         layoutManager = null

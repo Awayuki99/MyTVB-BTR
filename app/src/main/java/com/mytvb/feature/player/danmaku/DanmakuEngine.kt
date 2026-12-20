@@ -225,7 +225,7 @@ internal class DanmakuEngine(
                 textSizePx = sp(18f),
                 fontBorder = DANMAKU_FONT_BORDER_DEFAULT
             ),
-            speedLevel = 4,
+            speedLevel = 4f,
             area = 1f,
             laneDensity = DanmakuLaneDensity.Standard,
         )
@@ -706,12 +706,21 @@ internal class DanmakuEngine(
     private var drawMissLogRecycled: Int = 0
     private var drawMissLogGenMismatch: Int = 0
 
+    /** 烘焙色自带 alpha 按播放透明度缩放（仅供 draw 使用，保留颜色 RGB 与相对 alpha）。 */
+    private fun Int.withOpacity(opacityAlpha: Int): Int {
+        val alpha = (((this ushr 24) and 0xFF) * opacityAlpha) / 255
+        return (alpha.coerceIn(0, 255) shl 24) or (this and 0x00FFFFFF)
+    }
+
     override fun draw(canvas: Canvas, snapshot: RenderSnapshot, config: DanmakuConfig) {
         val cfg = config
         if (!cfg.enabled) return
 
         val opacityAlpha = (cfg.opacity * 255f).roundToInt().coerceIn(0, 255)
-        bitmapPaint.alpha = opacityAlpha
+        // 不在这里统一 setAlpha：Paint 的 alpha 与 color 是同一份状态，绘制双层 ALPHA_8
+        // 时随后 setColor 会把 alpha 覆盖成烘焙色自带值（描边 210/230、填充 255），
+        // opacity 实际不生效（issue#185：v2.1.38 起不透明度调节无变化）。改为逐条目
+        // 绘制前把 opacity 乘进 paint.color 的 alpha。
         val styleGen = cacheStyleGeneration
         val width = viewportWidth.coerceAtLeast(0)
         val nowMs = currentPositionMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -742,7 +751,22 @@ internal class DanmakuEngine(
                 // x 量化到 0.5px：部分 TV GPU 对任意浮点坐标的位图采样/合成走慢路径，
                 // 0.5px 步进视觉不可感知（滚动速度 ~0.35px/ms，即每 ~1.4ms 移动一格）。
                 val drawX = (x * 2f).roundToInt() * 0.5f
-                canvas.drawBitmap(entry.bitmap, drawX, yTop, bitmapPaint)
+                val fillBmp = entry.fillBitmap
+                if (fillBmp != null && !fillBmp.isRecycled) {
+                    // 双层纯文字（描边/填充各一张 ALPHA_8）：先描边后填充，同 drawX/yTop。
+                    // ALPHA_8 只存 alpha 通道，颜色与透明度都由 paint.color 提供；烘焙色
+                    // 自带 alpha（描边 210/230、填充 255），绘制前按 opacity 缩放，
+                    // 保持「描边略透、填充实」的相对关系（issue#185）。
+                    bitmapPaint.color = entry.strokeColor.withOpacity(opacityAlpha)
+                    canvas.drawBitmap(entry.bitmap, drawX, yTop, bitmapPaint)
+                    bitmapPaint.color = entry.fillColor.withOpacity(opacityAlpha)
+                    canvas.drawBitmap(fillBmp, drawX, yTop, bitmapPaint)
+                } else {
+                    // 单层 ARGB 位图：颜色取自位图，paint 只贡献 alpha；必须显式设置，
+                    // 否则会沿用上一条双层条目 paint.color 的 alpha（烘焙值），opacity 失真。
+                    bitmapPaint.color = (opacityAlpha shl 24) or 0x00FFFFFF
+                    canvas.drawBitmap(entry.bitmap, drawX, yTop, bitmapPaint)
+                }
                 cachedDrawn++
                 continue
             }
@@ -2214,7 +2238,7 @@ internal class DanmakuEngine(
         return x.coerceAtLeast(0f)
     }
 
-    private fun computeRollingDurationMs(speedLevel: Int): Int {
+    private fun computeRollingDurationMs(speedLevel: Float): Int {
         // Keep the speed scale aligned with the project's previous implementation.
         // (User feedback: new 10 ~= old 4 was too slow.)
         val speed = speedMultiplier(speedLevel)
@@ -2222,19 +2246,22 @@ internal class DanmakuEngine(
         return duration.coerceIn(MIN_ROLLING_DURATION_MS, MAX_ROLLING_DURATION_MS)
     }
 
-    private fun speedMultiplier(level: Int): Float =
+    private fun speedMultiplier(level: Float): Float =
         // 对齐 akdanmaku toDanmakuDurationMs 各档时长：multiplier = 6000 / akMs。
         // （akdanmaku 档位 1→12000ms ... 9→2160ms，缺 4 档补 6000ms 对齐 level 4/5。）
-        when (min(10, max(1, level))) {
-            1 -> 0.50f   // 6000/12000
-            2 -> 0.588f  // 6000/10200
-            3 -> 0.714f  // 6000/8400
-            4 -> 1.0f    // 6000/6000（akdanmaku 原 else 回退，此处显式对齐）
-            5 -> 1.0f    // 6000/6000
-            6 -> 1.25f   // 6000/4800
-            7 -> 1.5625f // 6000/3840
-            8 -> 2.0f    // 6000/3000
-            9 -> 2.778f  // 6000/2160
+        // 0.5/0.75 为超慢档（issue#124：车机嫌 1 档 12s/屏仍偏快），低于 0.5 钳到 0.5。
+        when (level.coerceIn(0.5f, 9f)) {
+            0.5f -> 0.25f   // 6000/24000
+            0.75f -> 0.375f // 6000/16000
+            1f -> 0.50f   // 6000/12000
+            2f -> 0.588f  // 6000/10200
+            3f -> 0.714f  // 6000/8400
+            4f -> 1.0f    // 6000/6000（akdanmaku 原 else 回退，此处显式对齐）
+            5f -> 1.0f    // 6000/6000
+            6f -> 1.25f   // 6000/4800
+            7f -> 1.5625f // 6000/3840
+            8f -> 2.0f    // 6000/3000
+            9f -> 2.778f  // 6000/2160
             else -> 2.778f
         }
 
@@ -2242,7 +2269,8 @@ internal class DanmakuEngine(
         private const val TAG = "BlblDmEngine"
         private const val DEFAULT_ROLLING_DURATION_MS = 6_000f
         private const val MIN_ROLLING_DURATION_MS = 2_000
-        private const val MAX_ROLLING_DURATION_MS = 20_000
+        // 0.5 档滚动时长 24s，上限随之抬到 24s（历史最高档 1 档为 12s，不受影响）
+        private const val MAX_ROLLING_DURATION_MS = 24_000
 
         private const val FIXED_DURATION_MS = 4_000
         private const val MAX_LONG_SCROLL_SPEED_RATIO = 1.5f

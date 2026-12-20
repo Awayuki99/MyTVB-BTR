@@ -6,6 +6,7 @@ import androidx.media3.datasource.TransferListener
 import com.mytvb.core.common.log.AppLog
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 
 /**
  * CCTV H5e 加密流解密 DataSource（issue#106 阶段二）。
@@ -27,7 +28,9 @@ class CctvH5eDataSource(
     private val vodMode: Boolean = false,
     /** 同段解密失败达到 [TRAP_FAIL_LIMIT] 时的直通通知（宿主用于立即回退，
      *  不等 media3 错误传播链）。在加载线程回调，宿主自行切主线程。 */
-    private val fatalListener: ((String) -> Unit)? = null
+    private val fatalListener: ((String) -> Unit)? = null,
+    /** VOD 模式下 WebView 解密器使用的 context（Application 级即可）。 */
+    private val context: android.content.Context? = null
 ) : DataSource {
 
     companion object {
@@ -40,9 +43,15 @@ class CctvH5eDataSource(
         private const val TRAP_FAIL_LIMIT = 3
         private val trapFailCounts = HashMap<String, Int>()
 
+        /** 本会话累计解密成功分片数，随失败日志一起打出：用来区分「一进来就
+         *  解不开」和「播了一阵才解不开」（issue#132 二次反馈是后者：约 20 个
+         *  分片之后开始三连空）。换台/换集时随 [resetTrapFailures] 清零。 */
+        private val decryptOkCount = java.util.concurrent.atomic.AtomicInteger()
+
         /** 换集/换会话时清零（由播放器调用）。 */
         fun resetTrapFailures() {
             synchronized(trapFailCounts) { trapFailCounts.clear() }
+            decryptOkCount.set(0)
         }
     }
 
@@ -60,6 +69,15 @@ class CctvH5eDataSource(
     override fun open(dataSpec: DataSpec): Long {
         close()
         openedUri = dataSpec.uri
+        // 直播起播预取交接（issue#106 换台提速）：命中（清单原文/已解密分片）直接回放，
+        // 跳过上游网络与解密。take 即删——媒体清单仅首次请求命中，reload 走网络。
+        // 点播（vodMode）URL 与直播不同命名空间，天然不会误命中。
+        CctvLivePrefetcher.take(dataSpec.uri.toString())?.let { prefetched ->
+            decryptedBuffer = prefetched
+            bufferOffset = 0
+            AppLog.i(TAG, "预取命中 uri=${dataSpec.uri.lastPathSegment} size=${prefetched.size}")
+            return prefetched.size.toLong()
+        }
         upstream.open(dataSpec)
 
         // 整段读入（HLS 分片响应有 Content-Length；流式兜底读到 EOF）
@@ -78,10 +96,36 @@ class CctvH5eDataSource(
             val started = android.os.SystemClock.elapsedRealtime()
             val decrypted = try {
                 if (vodMode) {
-                    CctvH5eDecryptor.decryptVodTransportStream(bytes)
+                    // 影视 VOD：优先离屏 WebView（官方 JS 引擎跑 worker，与上游参照
+                    // 字节级一致）；WebView 不可用/失败时回退 native（trap 概率高，
+                    // 走既有 fatal 链兜底）。
+                    val jsDecrypted = context?.let { ctx ->
+                        try {
+                            H5eWebViewDecryptor.decryptVodSegment(ctx, bytes)
+                        } catch (e: InterruptedIOException) {
+                            // 加载线程已被 media3 seek / 取消打断：不是解密失败，不回退
+                            // native 白解一遍，原样抛出让上层按取消处理
+                            throw e
+                        } catch (t: Throwable) {
+                            AppLog.w(TAG, "WebView 解密抛异常 uri=${dataSpec.uri.lastPathSegment} " +
+                                "${t.javaClass.simpleName}: ${t.message}")
+                            null
+                        }
+                    }
+                    if (jsDecrypted != null) {
+                        jsDecrypted
+                    } else {
+                        AppLog.w(TAG, "WebView 解密失败，回退 native uri=${dataSpec.uri.lastPathSegment}")
+                        CctvH5eDecryptor.decryptVodTransportStream(bytes)
+                    }
                 } else {
                     CctvH5eDecryptor.decryptTransportStream(bytes)
                 }
+            } catch (e: InterruptedIOException) {
+                // seek/取消导致的等待中断（InterruptedIOException 也是 IOException，
+                // 会被下面的 Throwable 分支包成普通加载错误）：原样上抛，media3 Loader
+                // 对已取消加载抛出的异常按取消静默收尾，不当播放错误
+                throw e
             } catch (t: Throwable) {
                 AppLog.e(TAG, "H5e 解密异常 uri=${dataSpec.uri.lastPathSegment}", t)
                 throw IOException("H5e decrypt failed: ${t.message}", t)
@@ -89,7 +133,11 @@ class CctvH5eDataSource(
             if (decrypted == null) {
                 val key = dataSpec.uri.toString()
                 val fails = synchronized(trapFailCounts) { trapFailCounts.merge(key, 1, Int::plus)!! }
-                AppLog.e(TAG, "H5e 解密返回空（trap/会话未就绪）uri=${dataSpec.uri.lastPathSegment} fail#$fails")
+                // native 四条拒收路径（trap/未加密/init 失败/取消）在 logcat 各有
+                // 日志，但 release 用户只能导 AppLog——把原因带回同线程的这里打出来
+                val reason = runCatching { CctvH5eDecryptor.lastDecryptFailureReason() }.getOrNull()
+                AppLog.e(TAG, "H5e 解密返回空（trap/会话未就绪）uri=${dataSpec.uri.lastPathSegment} " +
+                    "fail#$fails ok=${decryptOkCount.get()} native=${reason ?: "unknown"}")
                 if (fails >= TRAP_FAIL_LIMIT) {
                     // 确定性失败：直接通知宿主回退（media3 对 source error 的内部
                     // 恢复/重试链要拖几十秒，等不起），同时抛非 IOException 让
@@ -100,7 +148,8 @@ class CctvH5eDataSource(
                 throw H5eDecryptException("H5e decrypt rejected segment")
             }
             val cost = android.os.SystemClock.elapsedRealtime() - started
-            AppLog.i(TAG, "H5e 分片解密 ok size=${decrypted.size} costMs=$cost vod=$vodMode")
+            AppLog.i(TAG, "H5e 分片解密 ok#${decryptOkCount.incrementAndGet()} " +
+                "size=${decrypted.size} costMs=$cost vod=$vodMode")
             bytes = decrypted
         }
         decryptedBuffer = bytes
@@ -141,9 +190,10 @@ class CctvH5eDataSource(
     class Factory(
         private val upstreamFactory: DataSource.Factory,
         private val vodMode: Boolean = false,
-        var fatalDecryptListener: ((String) -> Unit)? = null
+        var fatalDecryptListener: ((String) -> Unit)? = null,
+        private val context: android.content.Context? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            CctvH5eDataSource(upstreamFactory.createDataSource(), vodMode, fatalDecryptListener)
+            CctvH5eDataSource(upstreamFactory.createDataSource(), vodMode, fatalDecryptListener, context)
     }
 }

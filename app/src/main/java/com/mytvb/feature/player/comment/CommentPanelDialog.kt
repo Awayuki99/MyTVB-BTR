@@ -1,8 +1,11 @@
 package com.mytvb.feature.player.comment
 
+import com.mytvb.core.ui.video.resolveThemedTextColor
+
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -29,12 +32,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import com.mytvb.core.ui.base.AppToast
+import com.mytvb.core.ui.base.isPortraitScreen
+import com.mytvb.network.api.BiliApi
 
 /**
  * 视频评论面板：贴屏幕右侧的竖版弹窗（对齐合集选集弹窗形态）。
  * 根评论列表与楼中楼两个 RecyclerView 复用同一 Adapter 与 RecycledViewPool，
  * 排序 tab（热门/最新）焦点联动切换；BACK 分层返回：
- * 图片查看器 → 楼中楼回根列表（聚焦原评论）→ 关面板。
+ * 图片查看器 → 楼中楼回根列表（聚焦原评论）→ 关面板；
+ * 详情页 initialThreadRpid 直达楼中楼时根列表层不存在，BACK/X 直接关面板回来源页。
  *
  * 加载语义对齐 blbl.cat3399.feature.video.comment.VideoCommentsPanelController
  * （token 竞态防护、endReached、fallbackTotalCount）；触底加载挂三处：
@@ -48,13 +54,21 @@ internal class CommentPanelDialog(
     /** 焦点在评论条目上按菜单键：打开该用户的主页弹窗（调用方负责先关本面板）。 */
     private val onOpenOwnerSpace: (VideoCommentItem) -> Unit,
     private val onDismissed: () -> Unit,
-    /** >0：showPanel 后直达该根评论的楼中楼（详情页评论 tab 点评论条进入；BACK 仍回面板根列表）。 */
+    /** >0：showPanel 后直达该根评论的楼中楼（详情页评论 tab 点评论条进入）。
+     *  直达模式下用户没经过根列表，BACK/X 直接关面板回来源页，不插入根列表一层。 */
     private val initialThreadRpid: Long = 0L,
 ) : AppCompatDialog(activity, R.style.DialogTheme) {
 
     companion object {
         private const val TAG = "CommentPanelDialog"
         private const val LOAD_MORE_THRESHOLD = 4
+
+        /** 翻页失败（503/-509/412 频控等）后的冷却时长：冷却期内不重发，到点自动重试一次。
+         *  无冷却时用户再按下方向键会立即重发，频控越打越紧，表现为"永远加载不出来"。 */
+        private const val LOAD_FAIL_COOLDOWN_MS = 15_000L
+
+        /** B 站评论接口的频控/风控码：临时性限制，冷却重试可恢复。 */
+        private val RATE_LIMIT_CODES = setOf(503, -509, 412, -352)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -71,6 +85,16 @@ internal class CommentPanelDialog(
     private var threadFetchJob: Job? = null
     private var threadFetchToken: Int = 0
     private val threadState = VideoCommentThreadPagingState()
+
+    /** 翻页失败冷却（SystemClock.elapsedRealtime 口径）：0=无冷却。到点自动重试一次。 */
+    private var rootLoadRetryNotBefore = 0L
+    private var threadLoadRetryNotBefore = 0L
+    private val retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var rootRetryRunnable: Runnable? = null
+    private var threadRetryRunnable: Runnable? = null
+
+    /** 当前楼中楼是 initialThreadRpid 直达进入（未经过根列表）——BACK/X 直接关面板。 */
+    private var threadEnteredDirectly = false
 
     private val commentsAdapter: VideoCommentsAdapter
     private val threadAdapter: VideoCommentsAdapter
@@ -91,17 +115,21 @@ internal class CommentPanelDialog(
 
         setOnDismissListener {
             scope.cancel()
+            rootRetryRunnable?.let { retryHandler.removeCallbacks(it) }
+            threadRetryRunnable?.let { retryHandler.removeCallbacks(it) }
             if (imageViewer.isViewing) imageViewer.dismiss()
             onDismissed()
         }
 
-        // 楼中楼的 X 只退评论详情回根列表（同 BACK 一层），不关整个面板
+        // 楼中楼的 X 与 BACK 同语义：直达模式关整个面板回来源页，普通模式只退评论详情回根列表
         binding.buttonClose.setOnClickListener {
-            if (imageViewer.isViewing) {
-                imageViewer.dismiss()
-            } else {
-                showRoot()
-                focusRoot(threadState.consumeReturnFocusRpid())
+            when {
+                imageViewer.isViewing -> imageViewer.dismiss()
+                threadEnteredDirectly -> this@CommentPanelDialog.cancel()
+                else -> {
+                    showRoot()
+                    focusRoot(threadState.consumeReturnFocusRpid())
+                }
             }
         }
 
@@ -134,6 +162,8 @@ internal class CommentPanelDialog(
             onLongClick = { item -> onRootCommentLongClick(item) },
             onItemFocused = { maybeLoadMoreCommentsFromLayout() },
             onTopEdge = { focusSelectedSortChip() },
+            onVideoLinkClick = { item -> showVideoLinkConfirm(item) },
+            onLikeClick = { item -> toggleLike(item) },
         )
         binding.recyclerComments.adapter = commentsAdapter
         binding.recyclerComments.layoutManager = LinearLayoutManager(activity)
@@ -156,6 +186,8 @@ internal class CommentPanelDialog(
             onItemFocused = { maybeLoadMoreThreadFromLayout() },
             // 主评论按"上"把焦点交给关闭按钮（对齐根列表第一项按上回排序 tab 的惯例）
             onTopEdge = { binding.buttonClose.requestFocus() },
+            onVideoLinkClick = { item -> showVideoLinkConfirm(item) },
+            onLikeClick = { item -> toggleLike(item) },
         )
         binding.recyclerCommentThread.adapter = threadAdapter
         binding.recyclerCommentThread.layoutManager = LinearLayoutManager(activity)
@@ -181,23 +213,41 @@ internal class CommentPanelDialog(
             binding.tvHint.text = activity.getString(R.string.player_comment_no_aid)
             binding.tvHint.visibility = View.VISIBLE
         }
-        window?.setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
-        // 右侧抽屉动画：开=右缘快速滑入，关=往右快速飞出
-        window?.setWindowAnimations(R.style.CommentPanelWindowAnimation)
+        val isPortrait = activity.resources.isPortraitScreen()
+        if (isPortrait) {
+            window?.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            window?.setDimAmount(0.45f)
+        } else {
+            window?.setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
+            // 右侧抽屉动画：开=右缘快速滑入，关=往右快速飞出
+            window?.setWindowAnimations(R.style.CommentPanelWindowAnimation)
+            // 去掉 DialogTheme 的全屏半透明蒙版（issue#150 需求2 用户反馈）：分屏/全屏
+            // 都要看得清背后视频，只保留右缘面板本体（仅本面板，不动全局 Dialog 主题）
+            window?.setDimAmount(0f)
+        }
         show()
-        // 宽度钳 92% 屏宽，高度贴满全屏（上下不留空隙）
         val dm = activity.resources.displayMetrics
-        val width = minOf(
-            activity.resources.getDimensionPixelSize(R.dimen.px740),
-            (dm.widthPixels * 0.92f).toInt()
-        )
-        window?.setLayout(width, WindowManager.LayoutParams.MATCH_PARENT)
+        if (isPortrait) {
+            window?.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                (dm.heightPixels * 0.72f).toInt()
+            )
+        } else {
+            // 宽度钳 92% 屏宽，高度贴满全屏（上下不留空隙）。
+            // px640（issue#179）：1080p 电视上占 33.3%，视频区 1280px 恰好 16:9 满宽
+            val width = minOf(
+                activity.resources.getDimensionPixelSize(R.dimen.px640),
+                (dm.widthPixels * 0.92f).toInt()
+            )
+            window?.setLayout(width, WindowManager.LayoutParams.MATCH_PARENT)
+        }
         if (aid > 0L) {
             reloadComments()
         }
-        // 直达楼中楼：面板根列表照常后台加载（BACK 可回），焦点交给楼中楼列表
+        // 直达楼中楼：面板根列表照常后台加载，焦点交给楼中楼列表；
+        // 直达模式用户没经过根列表，BACK/X 直接关面板回来源页
         if (initialThreadRpid > 0L) {
-            openThread(initialThreadRpid)
+            openThread(initialThreadRpid, direct = true)
         }
 
         // 初始焦点：优先列表首项，空列表/加载失败落排序 tab；窗口焦点监听 + post 双兜底
@@ -238,6 +288,8 @@ internal class CommentPanelDialog(
     private fun handleBackNavigation() {
         when {
             imageViewer.isViewing -> imageViewer.dismiss()
+            // 直达楼中楼：用户没经过根列表，BACK 直接关面板回来源页
+            isThreadVisible() && threadEnteredDirectly -> this@CommentPanelDialog.cancel()
             isThreadVisible() -> {
                 showRoot()
                 focusRoot(threadState.consumeReturnFocusRpid())
@@ -264,12 +316,15 @@ internal class CommentPanelDialog(
         binding.buttonClose.visibility = View.GONE
         binding.topTitle.text = activity.getString(R.string.player_comment_title)
         threadState.clearRoot()
+        // 已回到根列表：后续进楼中楼都是普通路径，BACK 恢复回根列表
+        threadEnteredDirectly = false
         commentsAdapter.invalidateSizing()
     }
 
-    private fun openThread(rootRpid: Long) {
+    private fun openThread(rootRpid: Long, direct: Boolean = false) {
         val safeRoot = rootRpid.takeIf { it > 0L } ?: return
         threadState.open(safeRoot)
+        threadEnteredDirectly = direct
         binding.recyclerComments.visibility = View.GONE
         binding.recyclerCommentThread.visibility = View.VISIBLE
         binding.sortRow.visibility = View.GONE
@@ -372,14 +427,117 @@ internal class CommentPanelDialog(
         openItemPictures(item, startIndex = 0)
     }
 
+    /** 菜单键点赞的进行中条目（rpid），防连按重复发请求。 */
+    private val likeInFlight = mutableSetOf<Long>()
+
     /**
-     * 菜单键打开评论用户主页：暂时下线（用户反馈先屏蔽），按菜单键不响应、原样分发。
-     * 恢复时把下面的菜单键分支加回 [dispatchKeyEvent] 即可，取焦点条目的逻辑
-     * 保留在 [focusedCommentItem]。
+     * 菜单键=聚焦条目点赞/取消赞（issue#179 验收反馈）。
+     * 原分支为「打开评论用户主页」，已按用户反馈下线，取焦点条目的逻辑保留在 [focusedCommentItem]。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_MENU) {
+            val item = focusedCommentItem()
+            // 带视频链接的评论（issue#183）：菜单键与触摸一致，都弹链接列表弹窗
+            if (!item?.videoLinks.isNullOrEmpty()) {
+                showVideoLinkConfirm(item)
+                return true
+            }
+            toggleLikeOnFocused()
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
+
+    /** 触摸点击链接文字（issue#183）：确认弹窗 → 播放页；遥控菜单键直接跳转不经此弹窗。 */
+    private fun showVideoLinkConfirm(item: VideoCommentItem) {
+        // 弹窗的点赞文案/动作都取当前最新态，保证与列表里的点赞显示一致
+        val adapter = if (isThreadVisible()) threadAdapter else commentsAdapter
+        val latest = adapter.itemByRpid(item.rpid) ?: item
+        CommentVideoLinkDialog(
+            context = activity,
+            links = latest.videoLinks,
+            liked = latest.myLiked,
+            onPlay = { link -> playCommentLink(link) },
+            onToggleLike = { toggleLike(latest) },
+        ).show()
+    }
+
+    /**
+     * 跳转播放评论内链接（issue#183）：必须先关面板——面板是 Dialog 不随 Activity 切换消失，
+     * PlayerActivity 是 singleTop 复用，不关会把新视频盖在面板下（实测「卡死」）；
+     * dismiss 走 onDismissed → exitCommentSplitscreen + 焦点恢复后再启动。
+     */
+    private fun playCommentLink(link: String) {
+        dismiss()
+        if (link.startsWith("BV")) {
+            com.mytvb.ui.activity.PlayerActivity.start(activity, bvid = link)
+        } else {
+            val aid = link.removePrefix("av").toLongOrNull() ?: return
+            com.mytvb.ui.activity.PlayerActivity.start(activity, aid = aid)
+        }
+    }
+
+    /** 菜单键打开评论内视频链接（issue#183）：取该评论第一个链接。 */
+    private fun openLinkedVideo(item: VideoCommentItem) {
+        val link = item.videoLinks.firstOrNull()?.id ?: return
+        playCommentLink(link)
+    }
+
+    private fun toggleLikeOnFocused() {
+        val item = focusedCommentItem() ?: return
+        toggleLike(item)
+    }
+
+    /** 点赞/取消（菜单键与点赞按钮共用，issue#183）：成功后回写当前列表态。 */
+    private fun toggleLike(snapshot: VideoCommentItem) {
+        if (snapshot.threadSectionTitle != null) return
+        // 用当前列表里的最新态算目标动作：菜单键/弹窗拿到的 item 可能是旧 bind 快照，
+        // 直接用会把「取消点赞」算成「点赞」（issue#183 验收反馈：状态对不上）
+        val adapterCurrent = if (isThreadVisible()) threadAdapter else commentsAdapter
+        val item = adapterCurrent.itemByRpid(snapshot.rpid) ?: snapshot
+        if (!likeInFlight.add(item.rpid)) return
+        val target = !item.myLiked
+        scope.launch {
+            val activity: AppCompatActivity? = activity
+            try {
+                val ok = BiliApi.commentLike(
+                    type = item.type,
+                    oid = item.oid,
+                    rpid = item.rpid,
+                    like = target,
+                )
+                if (!ok) {
+                    if (activity != null) {
+                        AppToast.show(activity, activity.getString(R.string.toast_need_login))
+                    }
+                    return@launch
+                }
+                // 回写当前可见列表；根评论在根列表/楼中楼各有一份副本，两处都更新
+                val adapter = if (isThreadVisible()) threadAdapter else commentsAdapter
+                adapter.updateLikeState(item.rpid, target)
+                if (item.isThreadRoot) {
+                    (if (isThreadVisible()) commentsAdapter else threadAdapter)
+                        .updateLikeState(item.rpid, target)
+                }
+                // 操作结果提示（issue#183 验收反馈）：走 AppToast 跨窗口浮层——
+                // 面板是右侧 Dialog，挂 decorView 会相对面板居中偏右，系统子窗口按屏幕居中
+                AppToast.showOnWindow(
+                    binding.root,
+                    activity ?: return@launch,
+                    if (target) R.string.comment_liked_toast else R.string.comment_unliked_toast,
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException) return@launch
+                AppLog.w(TAG, "commentLike rpid=${item.rpid} fail", t)
+                if (activity != null) {
+                    AppToast.show(activity, activity.getString(R.string.toast_dislike_video_failed))
+                }
+            } finally {
+                likeInFlight.remove(item.rpid)
+            }
+        }
+    }
+
 
     private fun focusedCommentItem(): VideoCommentItem? {
         val recycler = if (isThreadVisible()) binding.recyclerCommentThread else binding.recyclerComments
@@ -418,8 +576,8 @@ internal class CommentPanelDialog(
     }
 
     private fun updateSortUi() {
-        val selected = ContextCompat.getColor(activity, R.color.textColor)
-        val unselected = ContextCompat.getColor(activity, R.color.subTextColor)
+        val selected = resolveThemedTextColor(activity, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
+        val unselected = resolveThemedTextColor(activity, android.R.attr.textColorSecondary, 0xFFCCCCCC.toInt())
 
         val hotSelected = commentSort == VIDEO_COMMENT_SORT_HOT
         binding.tabSortHot.isSelected = hotSelected
@@ -460,8 +618,12 @@ internal class CommentPanelDialog(
                     val pageData = dataSource.loadRootPage(oid = aid, sort = commentSort, cursorOffset = null)
                     if (token != commentsFetchToken) return@launch
 
+                    rootLoadRetryNotBefore = 0L
                     commentsState.replace(pageData)
-                    updateTitle(pageData.totalCount.coerceAtLeast(0).toLong())
+                    // 直达模式下根列表在后台加载，加载完不能覆盖楼中楼的「评论详情」标题
+                    if (!isThreadVisible()) {
+                        updateTitle(pageData.totalCount.coerceAtLeast(0).toLong())
+                    }
 
                     commentsAdapter.setItems(commentsState.items)
                     if (commentsState.items.isEmpty()) {
@@ -483,6 +645,8 @@ internal class CommentPanelDialog(
 
     private fun loadMoreComments() {
         if (commentsFetchJob?.isActive == true || commentsState.endReached) return
+        // 频控冷却期内不重发（失败后立刻按键重试会把 503 风控越打越紧）
+        if (SystemClock.elapsedRealtime() < rootLoadRetryNotBefore) return
         val cursorOffset = commentsState.nextCursorOffset ?: return
         val token = ++commentsFetchToken
 
@@ -497,6 +661,7 @@ internal class CommentPanelDialog(
                     )
                     if (token != commentsFetchToken) return@launch
 
+                    rootLoadRetryNotBefore = 0L
                     if (!commentsState.append(pageData)) {
                         return@launch
                     }
@@ -505,11 +670,24 @@ internal class CommentPanelDialog(
                 } catch (t: Throwable) {
                     if (t is CancellationException) return@launch
                     AppLog.w(TAG, "loadMoreComments failed aid=$aid sort=$commentSort cursor=$cursorOffset", t)
+                    scheduleRootRetry()
                     showCommentLoadError(t)
                 } finally {
                     if (token == commentsFetchToken) commentsFetchJob = null
                 }
             }
+    }
+
+    /** 根列表翻页失败：进冷却并到点自动重试一次（成功则解除冷却）。 */
+    private fun scheduleRootRetry() {
+        rootLoadRetryNotBefore = SystemClock.elapsedRealtime() + LOAD_FAIL_COOLDOWN_MS
+        rootRetryRunnable?.let { retryHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            rootRetryRunnable = null
+            if (rootLoadRetryNotBefore != 0L && !commentsState.endReached) loadMoreComments()
+        }
+        rootRetryRunnable = runnable
+        retryHandler.postDelayed(runnable, LOAD_FAIL_COOLDOWN_MS)
     }
 
     private fun maybeLoadMoreCommentsFromLayout() {
@@ -583,6 +761,7 @@ internal class CommentPanelDialog(
                     if (token != threadFetchToken) return@launch
                     if (threadState.rootRpid != root) return@launch
 
+                    threadLoadRetryNotBefore = 0L
                     threadState.replace(pageData)
                     threadAdapter.setItems(buildThreadDisplayItems())
 
@@ -607,6 +786,8 @@ internal class CommentPanelDialog(
         if (aid <= 0L) return
         val root = threadState.rootRpid.takeIf { it > 0L } ?: return
         if (threadFetchJob?.isActive == true || threadState.endReached) return
+        // 频控冷却期内不重发（同根列表）
+        if (SystemClock.elapsedRealtime() < threadLoadRetryNotBefore) return
 
         val nextPage = threadState.page + 1
         val token = ++threadFetchToken
@@ -623,6 +804,7 @@ internal class CommentPanelDialog(
                     if (token != threadFetchToken) return@launch
                     if (threadState.rootRpid != root) return@launch
 
+                    threadLoadRetryNotBefore = 0L
                     if (!threadState.append(nextPage = nextPage, replies = pageData.replies)) {
                         return@launch
                     }
@@ -631,11 +813,24 @@ internal class CommentPanelDialog(
                 } catch (t: Throwable) {
                     if (t is CancellationException) return@launch
                     AppLog.w(TAG, "loadMoreThread failed aid=$aid root=$root page=$nextPage", t)
+                    scheduleThreadRetry()
                     showCommentLoadError(t)
                 } finally {
                     if (token == threadFetchToken) threadFetchJob = null
                 }
             }
+    }
+
+    /** 楼中楼翻页失败：进冷却并到点自动重试一次（同 [scheduleRootRetry]）。 */
+    private fun scheduleThreadRetry() {
+        threadLoadRetryNotBefore = SystemClock.elapsedRealtime() + LOAD_FAIL_COOLDOWN_MS
+        threadRetryRunnable?.let { retryHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            threadRetryRunnable = null
+            if (threadLoadRetryNotBefore != 0L && !threadState.endReached) loadMoreThread()
+        }
+        threadRetryRunnable = runnable
+        retryHandler.postDelayed(runnable, LOAD_FAIL_COOLDOWN_MS)
     }
 
     private fun maybeLoadMoreThreadFromLayout() {
@@ -657,7 +852,14 @@ internal class CommentPanelDialog(
     // ---------- 错误 ----------
 
     private fun showCommentLoadError(t: Throwable) {
-        AppToast.show(activity, t.message ?: activity.getString(R.string.player_comment_load_failed))
+        // 503/-509/412 是 B 站评论接口频控码：请求过快被临时限制，冷却后重试可恢复
+        val rateLimited = (t as? com.mytvb.network.BiliClient.ApiException)?.code in RATE_LIMIT_CODES
+        val message = if (rateLimited) {
+            activity.getString(R.string.player_comment_rate_limited)
+        } else {
+            t.message ?: activity.getString(R.string.player_comment_load_failed)
+        }
+        AppToast.show(activity, message)
         val rootEmpty = commentsState.items.isEmpty() && !isThreadVisible()
         val threadEmpty = isThreadVisible() && threadState.items.isEmpty()
         if (rootEmpty || threadEmpty) {
@@ -670,7 +872,7 @@ internal class CommentPanelDialog(
 /** 评论列表分隔线：每条评论底部一条细线（最后一项不画），撑满弹窗宽度。
  *  楼中楼面板（[sectionTopLine]=true）另在小节行顶部画撑满粗线——布局里的线 View
  *  会被列表 padding 缩进（负 margin + clipChildren 也不可靠），Decoration 画必贴边。 */
-private class CommentDividerItemDecoration(
+internal class CommentDividerItemDecoration(
     context: Context,
     // 返回 true 表示该 position 与下一项之间不画线（楼中楼小节行粗线区域不叠细线）
     private val skipAfter: (RecyclerView.Adapter<*>, Int) -> Boolean = { _, _ -> false },

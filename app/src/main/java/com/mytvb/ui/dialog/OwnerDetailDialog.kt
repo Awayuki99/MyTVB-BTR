@@ -10,6 +10,7 @@ import android.view.LayoutInflater
 import android.view.Window
 import com.mytvb.core.ui.base.ChoiceDialog
 import com.mytvb.core.ui.base.DialogWindowFit
+import com.mytvb.core.ui.base.isPortraitScreen
 
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatDialog
@@ -21,6 +22,7 @@ import com.mytvb.core.ui.tab.focusNearestTabTo
 import com.mytvb.core.ui.tab.focusSelectedTab
 import com.mytvb.core.ui.user.UserBadgeText
 import com.mytvb.core.ui.user.UserBadgesStore
+import com.mytvb.core.ui.video.resolveThemedTextColor
 import com.mytvb.R
 import com.mytvb.core.common.log.AppLog
 import com.mytvb.databinding.DialogOwnerDetailBinding
@@ -28,6 +30,7 @@ import com.mytvb.event.AppEventHub
 import com.mytvb.model.user.CheckRelationModel
 import com.mytvb.model.video.Owner
 import com.mytvb.model.video.VideoModel
+import com.mytvb.model.video.toVideoModel
 import com.mytvb.network.session.SessionStateRepository
 import com.mytvb.repository.UserRepository
 import com.mytvb.ui.activity.PlayerActivity
@@ -36,6 +39,7 @@ import com.mytvb.core.ui.base.VideoRecyclerViewTuning
 import com.mytvb.core.ui.layout.WrapContentGridLayoutManager
 import com.mytvb.core.ui.decoration.GridSpacingItemDecoration
 import com.mytvb.core.common.content.ContentFilter
+import com.mytvb.core.ui.focus.dispatchNavKeyWithSound
 import com.mytvb.core.ui.focus.tv.GridTvFocusStrategy
 import com.mytvb.core.ui.focus.tv.TvDataChangeReason
 import com.mytvb.core.ui.focus.tv.TvListFocusController
@@ -71,13 +75,21 @@ class OwnerDetailDialog(
         // 定位当前视频的翻页搜索上限（页）。超过即放弃，走直播回放 fallback 或默认焦点。
         const val MAX_SEARCH_PAGES = 10
 
+        // 动态视频 tab 单次加载最多翻的原始动态页数（issue#151，v1/feed/space 一页 12 条）
+        private const val MAX_RAW_PAGES_PER_FETCH = 4
+
         // B 站把直播回放投稿归为 UP 主名下自动生成的系列，名字模板"{UP名}的直播回放"。
         const val LIVE_REPLAY_SERIES_KEYWORD = "直播回放"
+
+        // 打开弹窗时后台并行预载首屏的合集类 tab 上限。合集多的 UP 有几十个合集，
+        // 全铺会瞬间发出几十个请求触发风控；其余 tab 等用户切过去再按需加载。
+        const val COLLECTION_PARALLEL_PREFETCH_LIMIT = 8
     }
 
     private val binding = DialogOwnerDetailBinding.inflate(LayoutInflater.from(context))
     private val userRepository: UserRepository by inject()
     private val sessionGateway: SessionStateRepository by inject()
+    private val appEventHub: AppEventHub by inject()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val videoAdapter = VideoAdapter(
         onTopEdgeUp = { focusTabFromContent() },
@@ -95,7 +107,7 @@ class OwnerDetailDialog(
         it.currentPlayingAid = currentAid
     }
 
-    private enum class TabKind { VIDEO, SERIES, SEASON }
+    private enum class TabKind { VIDEO, DYNAMIC_VIDEO, SERIES, SEASON }
 
     /**
      * 全局列表排序（对所有 tab 生效）：
@@ -136,6 +148,9 @@ class OwnerDetailDialog(
 
         // 视频 tab「最早发布」倒翻模式缓存的总投稿数（末页跳转用）
         var totalCount: Int = 0
+
+        // 动态视频 tab（issue#151/#172）的 v1/feed/space 翻页游标（数字字符串；空串即到头）
+        var dynamicOffset: String? = null
     }
 
     /** 一页数据的解析结果：过滤后的视频 + 翻页判定。 */
@@ -143,6 +158,7 @@ class OwnerDetailDialog(
 
     private val tabStates = mutableListOf<TabState>()
     private val videoTabState: TabState get() = tabStates[0]
+
     private var currentIndex = 0
     private var replayTabState: TabState? = null
     private var relationAttribute = 0
@@ -193,14 +209,15 @@ class OwnerDetailDialog(
     }
 
     private fun initView() {
+        val spanCount = if (context.resources.isPortraitScreen()) 2 else 3
         val spacing = context.resources.getDimensionPixelSize(R.dimen.px10)
-        binding.recyclerView.layoutManager = WrapContentGridLayoutManager(context, 3)
+        binding.recyclerView.layoutManager = WrapContentGridLayoutManager(context, spanCount)
         binding.recyclerView.adapter = videoAdapter
         VideoRecyclerViewTuning.apply(binding.recyclerView, videoAdapter)
         binding.recyclerView.setPadding(0, -spacing, 0, binding.recyclerView.paddingBottom)
         if (binding.recyclerView.itemDecorationCount == 0) {
             binding.recyclerView.addItemDecoration(
-                GridSpacingItemDecoration(3, spacing, true)
+                GridSpacingItemDecoration(spanCount, spacing, true)
             )
         }
         videoAdapter.setOnItemClickListener { _, item ->
@@ -279,24 +296,24 @@ class OwnerDetailDialog(
     }
 
     /**
-     * 探测 UP 主的系列与合集（x/polymer/web-space/home/seasons_series，2025+ 网页版新版接口），
+     * 探测 UP 主的系列与合集（x/polymer/web-space/seasons_series_list，跨页聚合取全），
      * 每个系列/合集各建一个 tab：series_list 里的直播回放自动系列（name 含"直播回放"）排最前，
      * 其后是其余系列与全部合集。探测失败静默（tab 栏只剩"视频"）。
      */
     private fun loadCollectionTabs() {
         scope.launch {
-            val result = userRepository.getSeasonsSeriesList(owner.mid)
-            result.onSuccess { response ->
-                val data = response.data
-                val seriesList = data?.series.orEmpty()
-                val seasonsList = data?.seasons.orEmpty()
+            val result = userRepository.getSeasonsSeriesAll(owner.mid)
+            result.onSuccess { bundle ->
+                val seriesList = bundle.series
+                val seasonsList = bundle.seasons
                 val replay = seriesList.firstOrNull {
                     it.seriesId > 0 && it.name.contains(LIVE_REPLAY_SERIES_KEYWORD)
                 }
                 AppLog.i(
                     TAG,
-                    "collections: code=${response.code} seasons=${seasonsList.joinToString("|") { it.name }} " +
-                        "series=${seriesList.joinToString("|") { it.name }} replay=${replay?.seriesId}"
+                    "collections: total=${bundle.totalCount} seasons=${seasonsList.size} series=${seriesList.size} " +
+                        "seasons_names=${seasonsList.joinToString("|") { it.name }} " +
+                        "series_names=${seriesList.joinToString("|") { it.name }} replay=${replay?.seriesId}"
                 )
                 var replayState: TabState? = null
                 if (replay != null && replay.seriesId > 0) {
@@ -321,27 +338,45 @@ class OwnerDetailDialog(
                     replayState.searching = true
                     selectTabIndex(tabStates.indexOf(replayState))
                 } else if (hasCurrentVideoToLocate() && !userEngagedContent) {
-                    // 后台并行预载回放+全部合集的第一页：命中即切（不用等视频流翻完 10 页）。
+                    // 后台并行预载回放+合集的第一页：命中即切（不用等视频流翻完 10 页）。
                     // 合集正序排列（老视频在前），从合集里点进来的老视频大概率第一页就命中；
                     // 不在任何合集/回放里的视频，由视频流搜索兜底。
-                    if (currentSeasonId > 0L) {
+                    val knownTarget = if (currentSeasonId > 0L) {
                         // 已知归属（播放页 ugcSeason.id）：该合集/系列 tab 直接并行翻页搜索，
                         // 不必等投稿流烧完 10 页——投稿按最新排序，老视频页数很深。
                         tabStates.drop(1).firstOrNull {
                             it.seasonId == currentSeasonId || it.seriesId == currentSeasonId
-                        }?.let { target ->
+                        }?.also { target ->
                             target.searching = true
                             AppLog.i(
                                 TAG,
                                 "locate: parallel search on known collection tab=${target.title} id=$currentSeasonId"
                             )
                         }
+                    } else {
+                        null
                     }
                     // UP 有直播回放系列时 fallback 链迟早要搜它：与投稿流并行翻页，
                     // 回放视频（不在投稿流里）的定位从"先烧完 10 页投稿"缩短为回放流自身翻页耗时。
                     replayState?.searching = true
+                    // 合集可能几十个，全部铺首屏会瞬间发出几十个请求触发风控：
+                    // 回放/已知目标优先，其余按顺序只铺前若干个，剩下的等用户切到该 tab 再按需加载。
+                    var prefetchedCount = 0
+                    listOfNotNull(replayState, knownTarget).distinct().forEach { state ->
+                        if (prefetchedCount < COLLECTION_PARALLEL_PREFETCH_LIMIT &&
+                            !state.loadedFirstPage && state.items.isEmpty()
+                        ) {
+                            loadTabPage(state)
+                            prefetchedCount++
+                        }
+                    }
                     tabStates.drop(1).forEach { state ->
-                        if (!state.loadedFirstPage && state.items.isEmpty()) loadTabPage(state)
+                        if (prefetchedCount >= COLLECTION_PARALLEL_PREFETCH_LIMIT) return@forEach
+                        if (state === replayState || state === knownTarget) return@forEach
+                        if (!state.loadedFirstPage && state.items.isEmpty()) {
+                            loadTabPage(state)
+                            prefetchedCount++
+                        }
                     }
                 }
             }.onFailure {
@@ -364,7 +399,10 @@ class OwnerDetailDialog(
         // 独立背景/焦点文字色/DPAD 上下导航（该扩展幂等，重复绑定无害）。
         binding.tabLayout.enableDirectTabNavigation(
             onNavigateDown = {
-                tvFocusController?.focusPrimary() == true
+                // 焦点下探到内容列表；列表空/未布局时也吞掉按键，
+                // 避免几何搜索把焦点甩到相邻 tab（issue#190 4：下键隔一个合集跳）
+                tvFocusController?.focusPrimary()
+                true
             },
             onNavigateUp = {
                 // tab 正上方最近的可达控件是头部行排序按钮（全屏页同款：tab UP → 排序按钮）
@@ -373,7 +411,8 @@ class OwnerDetailDialog(
             onEdgeRight = {
                 // 最右 tab 右键：聚焦同行右端的排序按钮
                 if (binding.buttonOrder.isVisible) binding.buttonOrder.requestFocus() else false
-            }
+            },
+            autoSwitchOnFocus = true
         )
         AppLog.i(TAG, "tab added: ${state.kind} ${state.title} seriesId=${state.seriesId} seasonId=${state.seasonId}")
         return state
@@ -422,7 +461,8 @@ class OwnerDetailDialog(
 
     /** 合集/系列接口只支持时间方向：最多播放时改由客户端拉全量后按 stat.view 排序。 */
     private fun needsClientSideSort(state: TabState): Boolean =
-        state.kind != TabKind.VIDEO && order == OwnerListOrder.MOST_VIEWED
+        state.kind != TabKind.VIDEO && state.kind != TabKind.DYNAMIC_VIDEO &&
+            order == OwnerListOrder.MOST_VIEWED
 
     /**
      * 视频 tab「最早发布」：投稿接口无正序参数，改为跳到末页（最老的一页）倒着翻、
@@ -485,6 +525,37 @@ class OwnerDetailDialog(
                     ).getOrThrow().data ?: error("empty data")
                     TabPage(data.archives, data.hasMore)
                 }
+            }
+            TabKind.DYNAMIC_VIDEO -> {
+                // 动态视频稀疏（动态流里图文/转发/普通投稿占绝大多数）：单次调用内连续翻原始页，
+                // 直接按网页版 v1/feed/space 原生 badge.text="动态视频" 过滤（不再额外拉 arc/list，
+                // 也避免把不在投稿列表的充电专属直播回放误判为动态视频）。
+                var hits: List<VideoModel> = emptyList()
+                var hasMore = true
+                var rawPages = 0
+                while (rawPages < MAX_RAW_PAGES_PER_FETCH) {
+                    val offset = state.dynamicOffset
+                    if (rawPages > 0 && offset.isNullOrBlank()) {
+                        // 游标缺失即到头：不带 offset 的请求会重复下发第一页
+                        hasMore = false
+                        break
+                    }
+                    val data = userRepository.getUpDynamicFeed(owner.mid, offset = offset)
+                        .getOrThrow().data ?: break
+                    rawPages++
+                    val pageHits = data.items
+                        .mapNotNull { it.toVideoModel() }
+                        .filter { com.mytvb.model.video.DynamicVideoClassifier.isDynamicVideo(it) }
+                    hits = hits + pageHits
+                    hasMore = data.hasMore && data.offset.isNotBlank()
+                    if (hasMore) state.dynamicOffset = data.offset
+                    if (hits.isNotEmpty() || !hasMore) break
+                }
+                AppLog.d(
+                    TAG,
+                    "fetch dynamic-video rawPages=$rawPages hits=${hits.size} hasMore=$hasMore"
+                )
+                TabPage(hits, hasMore)
             }
             TabKind.SERIES -> {
                 val data = userRepository.getSeriesArchives(
@@ -841,6 +912,10 @@ class OwnerDetailDialog(
     /** 空 tab 提示：当前 tab 首屏加载完成且无内容时显示（加载中/失败/客户端排序拉全中/有内容都隐藏）。 */
     private fun updateEmptyState() {
         val state = activeState()
+        // 动态视频 tab 用专属文案（「暂无内容」在该语境下会让人分不清是没视频还是加载失败）
+        binding.tvEmpty.setText(
+            if (state.kind == TabKind.DYNAMIC_VIDEO) R.string.no_dynamic_video else R.string.empty
+        )
         binding.tvEmpty.visibility = if (
             state.loadedFirstPage && state.items.isEmpty() &&
             !(needsClientSideSort(state) && state.hasMore)
@@ -867,12 +942,16 @@ class OwnerDetailDialog(
     private fun setupTabBar() {
         val tabLayout = binding.tabLayout
         tabStates.add(TabState(TabKind.VIDEO, context.getString(R.string.video)))
+        tabStates.add(TabState(TabKind.DYNAMIC_VIDEO, context.getString(R.string.dynamic_video)))
         tabLayout.addTab(tabLayout.newTab().setText(tabStates[0].title))
+        tabLayout.addTab(tabLayout.newTab().setText(tabStates[1].title))
         tabLayout.getTabAt(0)?.select()
         tabLayout.visibility = View.VISIBLE
         tabLayout.enableDirectTabNavigation(
             onNavigateDown = {
-                tvFocusController?.focusPrimary() == true
+                // 同 setupTabBar：空列表也吞键，防止焦点在 tab 栏之间乱跳
+                tvFocusController?.focusPrimary()
+                true
             },
             onNavigateUp = {
                 // tab 正上方最近的可达控件是头部行排序按钮（全屏页同款：tab UP → 排序按钮）
@@ -881,7 +960,8 @@ class OwnerDetailDialog(
             onEdgeRight = {
                 // 最右 tab 右键：聚焦头部行（关注按钮左侧）的排序按钮
                 binding.buttonOrder.requestFocus()
-            }
+            },
+            autoSwitchOnFocus = true
         )
         tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
@@ -911,6 +991,7 @@ class OwnerDetailDialog(
             s.searchDone = false
             s.scrollPos = -1
             s.totalCount = 0
+            s.dynamicOffset = null
             s.prefetchJob?.cancel()
             s.prefetchJob = null
         }
@@ -939,11 +1020,15 @@ class OwnerDetailDialog(
     }
 
     private fun focusDefault() {
+        // 默认焦点落当前 tab 第一行第一个视频（与其他页面统一，issue#190 4）；
+        // 空投稿等列表无内容时才退回关注按钮。列表 diff/布局可能晚一帧，补一次 post。
         binding.recyclerView.post {
-            if (binding.buttonFollow.isVisible) {
-                binding.buttonFollow.requestFocus()
-            } else {
-                tvFocusController?.focusPrimary()
+            if (tvFocusController?.focusPrimary() == true) return@post
+            binding.recyclerView.post {
+                if (tvFocusController?.focusPrimary() == true) return@post
+                if (binding.buttonFollow.isVisible) {
+                    binding.buttonFollow.requestFocus()
+                }
             }
         }
     }
@@ -962,16 +1047,22 @@ class OwnerDetailDialog(
         }
     }
 
-    /** 白描边胶囊按钮样式：文字/图标统一白色，状态差异仅靠文案与 +/✓ 图标区分。 */
+    /** 描边胶囊按钮样式：文字/图标跟随主题（浅主题深色、深主题白色），状态差异靠文案与 +/✓ 图标。 */
     private fun updateFollowUi(
         labelRes: Int,
         iconRes: Int
     ) {
+        // 按钮底色走 ?attr/buttonBackgroundColor（白/粉浅主题为浅灰底），写死白色会白底白字（issue#166）；
+        // 必须用视图上下文取主题色：布局按宿主 Activity 主题 inflate，而 Dialog 自带 DialogTheme（深色基座），
+        // 用 dialog context 解析 textColorPrimary 仍是 #eeeeee 白字
+        val buttonTextColor = resolveThemedTextColor(
+            binding.root.context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt()
+        )
         binding.textFollow.text = context.getString(labelRes)
-        binding.textFollow.setTextColor(ContextCompat.getColor(context, R.color.white))
+        binding.textFollow.setTextColor(buttonTextColor)
         binding.iconFollow.setImageResource(iconRes)
         binding.iconFollow.imageTintList =
-            ContextCompat.getColorStateList(context, R.color.white)
+            android.content.res.ColorStateList.valueOf(buttonTextColor)
     }
 
     private fun toggleFollow() {
@@ -990,6 +1081,8 @@ class OwnerDetailDialog(
                                 attribute = relationAttribute
                             )
                         )
+                        appEventHub.dispatch(AppEventHub.Event.UserRelationChanged(owner.mid, followed = action == 1))
+                        AppLog.i(TAG, "toggleFollow success action=$action dispatch UserRelationChanged mid=${owner.mid}")
                         toast(
                             if (action == 1) context.getString(R.string.dialog_follow_success)
                             else context.getString(R.string.dialog_unfollowed)
@@ -1055,5 +1148,10 @@ class OwnerDetailDialog(
         replayTabState?.prefetchJob = null
         scope.cancel()
         super.dismiss()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 方向键移动焦点成功时播导航音（公共分发器，super 返回值原样透传）
+        return window.dispatchNavKeyWithSound(event) { super.dispatchKeyEvent(event) }
     }
 }

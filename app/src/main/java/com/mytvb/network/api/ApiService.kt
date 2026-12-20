@@ -26,7 +26,7 @@ import com.mytvb.model.video.HistoryListResponse
 import com.mytvb.model.video.LaterWatchWrapper
 import com.mytvb.model.video.RegionVideoListWrapper
 import com.mytvb.model.video.UserDynamicResponse
-import com.mytvb.model.video.AllDynamicResponse
+import com.mytvb.model.video.DynamicFeedResponse
 import com.mytvb.model.video.GetVideoByChannelWrapper
 import com.mytvb.model.player.OnlineTotalModel
 import com.mytvb.model.player.PgcV2Result
@@ -80,7 +80,9 @@ interface ApiService {
     suspend fun getFollowing(
         @Query("vmid") vmid: Long,
         @Query("pn") page: Int,
-        @Query("ps") pageSize: Int
+        @Query("ps") pageSize: Int,
+        // 排序（issue#142）：null=关注顺序，attention=最常访问（仅 vmid=自己时生效）；Retrofit 对 null 不拼参数
+        @Query("order_type") orderType: String? = null
     ): BaseResponse<GetFollowUserWrapper>
 
     @GET("x/relation/followers")
@@ -103,8 +105,15 @@ interface ApiService {
         @QueryMap params: Map<String, String>
     ): BaseResponse<UserDynamicResponse>
 
-    /** UP 主合集与系列列表（含"直播回放"自动系列），2025+ 网页版新版接口，无需 WBI 签名。
+    /** UP 主合集与系列列表（含"直播回放"自动系列），旧版网页版接口：page_num 真翻页、page.total 为总条数。
      *  Referer 由 HeaderInterceptor 对 web-space 路径统一置为 space.bilibili.com（必须，否则 -400）。 */
+    @GET("x/polymer/web-space/seasons_series_list")
+    suspend fun getSeasonsSeriesListLegacy(
+        @QueryMap params: Map<String, String>
+    ): BaseResponse<SeasonsSeriesListResponse>
+
+    /** 同上的新版接口（home/seasons_series）：实测忽略 page_num、只返回第一页（合集 >20 个即缺），
+     *  仅作旧版接口失效时的兜底。 */
     @GET("x/polymer/web-space/home/seasons_series")
     suspend fun getSeasonsSeriesList(
         @QueryMap params: Map<String, String>
@@ -132,11 +141,23 @@ interface ApiService {
         @Query("web_location") webLocation: String = "333.999"
     ): BaseResponse<SeasonArchivesResponse>
 
-    @GET("x/polymer/web-dynamic/desktop/v1/feed/video")
+    /** 全部关注动态（网页版 v1，带 listOnlyfans 特性才能下发充电专属视频；登录态 Cookie 鉴权）。 */
+    @GET("x/polymer/web-dynamic/v1/feed/all")
     suspend fun getAllDynamic(
-        @Query("page") page: Int,
-        @Query("offset") offset: Long? = null
-    ): BaseResponse<AllDynamicResponse>
+        @Query("type") type: String = "video",
+        @Query("timezone_offset") timezoneOffset: Int = -480,
+        @Query("platform") platform: String = "web",
+        @Query("features") features: String = DYNAMIC_V1_ALL_FEATURES,
+        @Query("web_location") webLocation: String = "333.1365",
+        @Query("page") page: Int = 1,
+        @Query("offset") offset: String? = null
+    ): BaseResponse<DynamicFeedResponse>
+
+    /** 单 UP 动态流（网页版 v1，经 WBI + dm_img 签名并带 listOnlyfans 特性，含投稿/充电专属/动态视频）。 */
+    @GET("x/polymer/web-dynamic/v1/feed/space")
+    suspend fun getUpDynamicFeed(
+        @QueryMap params: Map<String, String>
+    ): BaseResponse<DynamicFeedResponse>
 
     @GET("x/space/wbi/acc/info")
     suspend fun getUserSpace(@QueryMap params: Map<String, String>): BaseResponse<UserSpaceInfo>
@@ -157,12 +178,6 @@ interface ApiService {
     suspend fun getHotList(
         @Query("pn") page: Int,
         @Query("ps") pageSize: Int
-    ): BaseResponse<ListDataModel<VideoModel>>
-
-    @GET("x/web-interface/ranking/v2")
-    suspend fun getRanking(
-        @Query("rid") rid: Int,
-        @Query("type") type: String = "all"
     ): BaseResponse<ListDataModel<VideoModel>>
 
     @GET("x/web-interface/dynamic/region")
@@ -507,6 +522,11 @@ interface ApiService {
         @QueryMap params: Map<String, String>
     ): BaseResponse<ChatRoomWrapper>
 
+    @GET("https://api.live.bilibili.com/xlive/lottery-interface/v1/lottery/getLotteryInfoWeb")
+    suspend fun getLiveLotteryInfoWeb(
+        @QueryMap params: Map<String, String>
+    ): BaseResponse<JsonObject>
+
     @POST("https://api.live.bilibili.com/xlive/web-room/v1/index/roomEntryAction")
     @FormUrlEncoded
     suspend fun liveRoomEntryAction(
@@ -669,4 +689,14 @@ interface ApiService {
     @FormUrlEncoded
     @POST("https://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
     suspend fun pollTvQrCode(@FieldMap params: Map<String, String>): BaseResponse<TvPollData>
+
+    companion object {
+        /** 网页版 v1 全部动态 features（含 listOnlyfans + onlyfansAssetsV2 才能下发充电专属视频）。 */
+        const val DYNAMIC_V1_ALL_FEATURES =
+            "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete"
+
+        /** 网页版 v1 单 UP 空间动态 features（含 listOnlyfans + onlyfansAssetsV2）。 */
+        const val DYNAMIC_V1_SPACE_FEATURES =
+            "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,forwardListHidden,decorationCard,commentsNewVersion,onlyfansAssetsV2,ugcDelete,onlyfansQaCard"
+    }
 }

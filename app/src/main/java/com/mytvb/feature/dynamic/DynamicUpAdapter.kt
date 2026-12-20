@@ -4,16 +4,21 @@ import android.view.LayoutInflater
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.mytvb.R
 import com.mytvb.databinding.CellFollowingBinding
 import com.mytvb.model.user.FollowingModel
+import com.mytvb.core.ui.focus.FocusAutoSwitch
 import com.mytvb.core.ui.image.ImageLoader
 import com.mytvb.core.ui.user.UserBadgeText
 import com.mytvb.core.ui.user.UserBadgesStore
+import java.lang.ref.WeakReference
 
 class DynamicUpAdapter(
     private val onItemClick: (FollowingModel) -> Unit,
+    // 长按 OK 打开 UP 主主页（issue#158）；「全部动态」条目（mid=0）无主页不响应
+    private val onItemLongClick: ((FollowingModel) -> Unit)? = null,
     private val onItemFocused: (() -> Unit)? = null,
     private val onLeftEdge: () -> Boolean = { false },
     private val onRightEdge: () -> Boolean = { false },
@@ -22,9 +27,23 @@ class DynamicUpAdapter(
     private val items = ArrayList<FollowingModel>()
     private var selectedPosition = 0
     private var avatarLoadsEnabled = false
+    private var autoSwitchToken = 0
+    private var pendingAutoSwitchHolder: WeakReference<ViewHolder>? = null
+
+    /**
+     * UP 列表朝向：横屏是左侧竖列（左右键=跨栏跳转），竖屏是顶部横条（左右键=条内移动）。
+     * 由 RecyclerView 实际 LayoutManager 决定，横竖共用同一 Adapter 不额外传参。
+     */
+    private var horizontalOrientation = false
 
     init {
         setHasStableIds(true)
+    }
+
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        super.onAttachedToRecyclerView(recyclerView)
+        horizontalOrientation =
+            (recyclerView.layoutManager as? LinearLayoutManager)?.orientation == RecyclerView.HORIZONTAL
     }
 
     fun setData(list: List<FollowingModel>) {
@@ -81,26 +100,89 @@ class DynamicUpAdapter(
         holder.bind(items[position], position == selectedPosition)
     }
 
+    override fun onViewRecycled(holder: ViewHolder) {
+        super.onViewRecycled(holder)
+        if (pendingAutoSwitchHolder?.get() === holder) {
+            pendingAutoSwitchHolder = null
+            autoSwitchToken++
+        }
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        super.onDetachedFromRecyclerView(recyclerView)
+        pendingAutoSwitchHolder = null
+        autoSwitchToken++
+    }
+
     inner class ViewHolder(
         private val binding: CellFollowingBinding
     ) : RecyclerView.ViewHolder(binding.root) {
 
         init {
             binding.root.setOnClickListener {
+                pendingAutoSwitchHolder = null
+                autoSwitchToken++
                 val position = bindingAdapterPosition
                 if (position != RecyclerView.NO_POSITION) {
                     items.getOrNull(position)?.let(onItemClick)
                 }
             }
-            binding.root.setOnFocusChangeListener { _, hasFocus ->
+            binding.root.setOnLongClickListener {
+                val position = bindingAdapterPosition
+                val up = position.takeIf { it != RecyclerView.NO_POSITION }
+                    ?.let { items.getOrNull(it) }
+                if (up != null && up.mid > 0L && onItemLongClick != null) {
+                    onItemLongClick.invoke(up)
+                    true
+                } else {
+                    // 不消费（含「全部动态」）：长按落空时回退为普通点击筛选
+                    false
+                }
+            }
+            binding.root.setOnFocusChangeListener { v, hasFocus ->
                 binding.textName.isSelected = hasFocus
                 if (hasFocus) {
                     onItemFocused?.invoke()
+                    if (FocusAutoSwitch.enabled()) {
+                        val pos = bindingAdapterPosition
+                        if (pos != RecyclerView.NO_POSITION && pos != selectedPosition) {
+                            val token = ++autoSwitchToken
+                            pendingAutoSwitchHolder = WeakReference(this)
+                            v.postDelayed({
+                                if (token != autoSwitchToken) return@postDelayed
+                                pendingAutoSwitchHolder = null
+                                if (!v.isAttachedToWindow || !v.hasFocus()) return@postDelayed
+                                val livePos = bindingAdapterPosition
+                                if (livePos == RecyclerView.NO_POSITION || livePos == selectedPosition) {
+                                    return@postDelayed
+                                }
+                                items.getOrNull(livePos)?.let(onItemClick)
+                            }, FocusAutoSwitch.DWELL_DELAY_MS)
+                        }
+                    }
+                } else {
+                    if (pendingAutoSwitchHolder?.get() === this) {
+                        pendingAutoSwitchHolder = null
+                        autoSwitchToken++
+                    }
                 }
             }
             binding.root.setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) {
                     return@setOnKeyListener false
+                }
+                // 竖屏顶部横排：左右键是条内移动，不能交给边缘回调（否则一按右就跳到下方
+                // 视频卡片、一按左就跑回底栏，用户实测报的「左右移动焦点跑视频卡片上」）。
+                // 条内首/尾消费按键不越界；下键进视频卡片，上键消费（横条已在内容区顶部）。
+                if (horizontalOrientation) {
+                    return@setOnKeyListener when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> bindingAdapterPosition <= 0
+                        KeyEvent.KEYCODE_DPAD_RIGHT ->
+                            bindingAdapterPosition >= itemCount - 1
+                        KeyEvent.KEYCODE_DPAD_DOWN -> onRightEdge()
+                        KeyEvent.KEYCODE_DPAD_UP -> true
+                        else -> false
+                    }
                 }
                 when (keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> onLeftEdge()
@@ -112,7 +194,7 @@ class DynamicUpAdapter(
 
         fun bind(item: FollowingModel, isSelected: Boolean) {
             binding.root.isSelected = isSelected
-            binding.indicator.visibility = if (isSelected) android.view.View.VISIBLE else android.view.View.INVISIBLE
+            // 选中指示竖条已随布局删除（issue#179 方案B：焦点左条由 list_background 承担，selected 仅灰底）
             // 关注接口本身下发 vip（大会员），头像框 pendant 仍只有空间接口才有
             val isVip = item.vip != null && item.vip.vipStatus == 1 && item.vip.vipType > 0
             val displayName = if (item.mid == 0L) {

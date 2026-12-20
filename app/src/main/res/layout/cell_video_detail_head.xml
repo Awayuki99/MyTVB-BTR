@@ -47,6 +47,22 @@
             android:layout_height="@dimen/px50"
             android:layout_gravity="center"
             app:srcCompat="@drawable/ic_play" />
+
+        <!-- 充电专属角标（issue#152）：详情接口下发 is_upower_* 字段，贴封面右上角 -->
+        <TextView
+            android:id="@+id/badge_charge_exclusive"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:background="@drawable/bg_charge_exclusive_badge"
+            android:paddingStart="@dimen/px10"
+            android:paddingTop="@dimen/px4"
+            android:paddingEnd="@dimen/px10"
+            android:paddingBottom="@dimen/px4"
+            android:text="@string/core_badge_charge_exclusive"
+            android:textColor="@android:color/white"
+            android:textSize="@dimen/px18"
+            android:visibility="gone" />
     </com.google.android.material.card.MaterialCardView>
 
     <View
@@ -69,10 +85,11 @@
         android:layout_width="@dimen/px80"
         android:layout_height="@dimen/px80"
         android:layout_marginTop="@dimen/px25"
-        android:background="@drawable/button_common"
+        android:background="@drawable/bg_hongguo_btn_detail"
         android:clickable="true"
         android:focusable="true"
         android:nextFocusLeft="@id/button_back_1"
+        android:nextFocusRight="@+id/button_coin"
         android:nextFocusUp="@+id/button_play"
         android:padding="@dimen/px20"
         app:layout_constraintTop_toBottomOf="@+id/card_cover"
@@ -88,10 +105,11 @@
         android:layout_width="@dimen/px80"
         android:layout_height="@dimen/px80"
         android:layout_marginStart="@dimen/px20"
-        android:background="@drawable/button_common"
+        android:background="@drawable/bg_hongguo_btn_detail"
         android:clickable="true"
         android:focusable="true"
-        android:nextFocusLeft="@id/button_back_1"
+        android:nextFocusLeft="@+id/button_like"
+        android:nextFocusRight="@+id/button_favorite"
         android:nextFocusUp="@+id/button_play"
         android:padding="@dimen/px20"
         app:layout_constraintTop_toTopOf="@+id/button_like"
@@ -105,10 +123,10 @@
         android:layout_width="@dimen/px80"
         android:layout_height="@dimen/px80"
         android:layout_marginStart="@dimen/px20"
-        android:background="@drawable/button_common"
+        android:background="@drawable/bg_hongguo_btn_detail"
         android:clickable="true"
         android:focusable="true"
-        android:nextFocusLeft="@id/button_back_1"
+        android:nextFocusLeft="@+id/button_coin"
         android:nextFocusUp="@+id/button_play"
         android:padding="@dimen/px20"
         app:layout_constraintTop_toTopOf="@+id/button_like"
@@ -116,6 +134,46 @@
         app:layout_constraintStart_toEndOf="@+id/button_coin"
         app:srcCompat="@drawable/ic_favorite"
         app:tint="?android:attr/textColorPrimary" />
+
+    <!-- 互动数：点赞/投币/收藏数量，显示在操作图标正下方（issue#142） -->
+    <androidx.appcompat.widget.AppCompatTextView
+        android:id="@+id/text_like_count"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/px10"
+        android:gravity="center"
+        android:singleLine="true"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="@dimen/px22"
+        app:layout_constraintEnd_toEndOf="@+id/button_like"
+        app:layout_constraintStart_toStartOf="@+id/button_like"
+        app:layout_constraintTop_toBottomOf="@+id/button_like" />
+
+    <androidx.appcompat.widget.AppCompatTextView
+        android:id="@+id/text_coin_count"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/px10"
+        android:gravity="center"
+        android:singleLine="true"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="@dimen/px22"
+        app:layout_constraintEnd_toEndOf="@+id/button_coin"
+        app:layout_constraintStart_toStartOf="@+id/button_coin"
+        app:layout_constraintTop_toBottomOf="@+id/button_coin" />
+
+    <androidx.appcompat.widget.AppCompatTextView
+        android:id="@+id/text_favorite_count"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/px10"
+        android:gravity="center"
+        android:singleLine="true"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="@dimen/px22"
+        app:layout_constraintEnd_toEndOf="@+id/button_favorite"
+        app:layout_constraintStart_toStartOf="@+id/button_favorite"
+        app:layout_constraintTop_toBottomOf="@+id/button_favorite" />
 
     <com.mytvb.ui.widget.TripleActionProgressView
         android:id="@+id/view_triple_progress"
@@ -174,15 +232,31 @@
                 android:layout_marginTop="@dimen/px5"
                 android:text="@string/cell_fans_placeholder"
                 android:textColor="?android:attr/textColorSecondary"
-                android:textSize="@dimen/px24" />
+                android:textSize="@dimen/px22" />
         </androidx.appcompat.widget.LinearLayoutCompat>
+
+        <!-- 联合投稿「合作」标（issue#151）：view.staff 非空时显示，评论区 UP 标同款粉胶囊 -->
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/text_coop_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/px12"
+            android:background="@drawable/bg_comment_up_badge"
+            android:paddingStart="@dimen/px10"
+            android:paddingTop="@dimen/px4"
+            android:paddingEnd="@dimen/px10"
+            android:paddingBottom="@dimen/px4"
+            android:text="@string/detail_coop_badge"
+            android:textColor="@android:color/white"
+            android:textSize="@dimen/px22"
+            android:visibility="gone" />
     </androidx.appcompat.widget.LinearLayoutCompat>
 
     <androidx.appcompat.widget.LinearLayoutCompat
         android:id="@+id/button_follow"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:background="@drawable/button_accent_outline"
+        android:background="@drawable/bg_hongguo_btn_detail"
         android:clickable="true"
         android:focusable="true"
         android:gravity="center_vertical"
@@ -202,7 +276,7 @@
             android:layout_width="@dimen/px30"
             android:layout_height="@dimen/px30"
             app:srcCompat="@drawable/ic_plus"
-            app:tint="@android:color/white" />
+            app:tint="?android:attr/textColorPrimary" />
 
         <androidx.appcompat.widget.AppCompatTextView
             android:id="@+id/text_follow"
@@ -210,7 +284,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="@dimen/px8"
             android:text="@string/follow"
-            android:textColor="@android:color/white"
+            android:textColor="?android:attr/textColorPrimary"
             android:textSize="@dimen/px26" />
     </androidx.appcompat.widget.LinearLayoutCompat>
 
@@ -230,7 +304,7 @@
         app:layout_constraintStart_toEndOf="@+id/card_cover"
         app:layout_constraintTop_toBottomOf="@+id/button_uploader" />
 
-    <!-- 数据行：官方手机端样式（播放数/评论数/发布时间/正在看），图标+数字组合 -->
+    <!-- 数据行：官方手机端样式（播放数/弹幕数/发布时间/正在看），图标+数字组合 -->
     <androidx.appcompat.widget.LinearLayoutCompat
         android:id="@+id/layout_stat_row"
         android:layout_width="0dp"
@@ -245,10 +319,11 @@
 
         <androidx.appcompat.widget.AppCompatImageView
             android:id="@+id/iv_stat_play"
-            android:layout_width="@dimen/px28"
-            android:layout_height="@dimen/px28"
-            app:srcCompat="@drawable/ic_play"
-            app:tint="@color/grey" />
+            android:layout_width="wrap_content"
+            android:layout_height="@dimen/px38"
+            android:adjustViewBounds="true"
+            app:srcCompat="@drawable/ic_video_play_count"
+            app:tint="?android:attr/textColorSecondary" />
 
         <androidx.appcompat.widget.AppCompatTextView
             android:id="@+id/text_stat_view"
@@ -260,11 +335,12 @@
 
         <androidx.appcompat.widget.AppCompatImageView
             android:id="@+id/iv_stat_comment"
-            android:layout_width="@dimen/px28"
-            android:layout_height="@dimen/px28"
+            android:layout_width="wrap_content"
+            android:layout_height="@dimen/px38"
+            android:adjustViewBounds="true"
             android:layout_marginStart="@dimen/px40"
-            app:srcCompat="@drawable/ic_comment"
-            app:tint="@color/grey" />
+            app:srcCompat="@drawable/ic_video_danmaku"
+            app:tint="?android:attr/textColorSecondary" />
 
         <androidx.appcompat.widget.AppCompatTextView
             android:id="@+id/text_stat_reply"
@@ -289,7 +365,7 @@
             android:layout_marginStart="@dimen/px40"
             android:visibility="gone"
             app:srcCompat="@drawable/ic_player_watching"
-            app:tint="@color/grey" />
+            app:tint="?android:attr/textColorSecondary" />
 
         <androidx.appcompat.widget.AppCompatTextView
             android:id="@+id/text_stat_online"
@@ -328,7 +404,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="@dimen/px15"
-            android:background="@drawable/button_accent_outline"
+            android:background="@drawable/bg_hongguo_btn_detail"
             android:clickable="true"
             android:focusable="true"
             android:paddingStart="@dimen/px20"
@@ -336,7 +412,7 @@
             android:paddingEnd="@dimen/px20"
             android:paddingBottom="@dimen/px10"
             android:text="@string/detail"
-            android:textColor="@android:color/white"
+            android:textColor="?android:attr/textColorPrimary"
             android:textSize="@dimen/px26"
             android:visibility="gone" />
     </androidx.appcompat.widget.LinearLayoutCompat>

@@ -7,7 +7,7 @@
     <color name="androidx_core_ripple_material_light">#1f000000</color>
     <color name="androidx_core_secondary_text_default_material_light">#8a000000</color>
     <color name="backgroundColor">#050505</color>
-    <color name="backgroundColorLight">#cfcfcf</color>
+    <color name="backgroundColorLight">#ffffff</color>
     <color name="background_floating_material_dark">@color/material_grey_800</color>
     <color name="background_floating_material_light">@android:color/white</color>
     <color name="background_material_dark">@color/material_grey_850</color>
@@ -26,6 +26,15 @@
     <color name="call_notification_decline_color">#d93025</color>
     <color name="cardview_dark_background">#424242</color>
     <color name="cardview_light_background">#ffffff</color>
+    <!-- 时钟胶囊底板（clock_pill_page）：深底主题白系 / 浅底主题黑系，透明度对齐设计稿
+         （deep: fill 14% + stroke 26%；light: fill 7% + stroke 16%）；OnVideo 供播放器
+         恒黑画面用（fill 16%，设计稿 .p-top .clock） -->
+    <color name="clockPillBgDark">#24ffffff</color>
+    <color name="clockPillBgLight">#12000000</color>
+    <color name="clockPillBgOnVideo">#29ffffff</color>
+    <color name="clockPillStrokeDark">#42ffffff</color>
+    <color name="clockPillStrokeLight">#29000000</color>
+    <color name="clockPillStrokeOnVideo">#42ffffff</color>
     <color name="colorAccent">#bb86fc</color>
     <color name="colorAccent2">#88bb86fc</color>
     <color name="design_dark_default_color_background">#121212</color>
@@ -59,9 +68,12 @@
     <color name="design_fab_stroke_top_inner_color">#1affffff</color>
     <color name="design_fab_stroke_top_outer_color">#2effffff</color>
     <color name="divideColor">#444444</color>
+    <!-- 黑主题中性按钮描边（buttonStrokeColor）：在页面底 #303030 / 弹窗底 #454545
+         上都可见的中性灰；白主题描边复用 divideColorLight #e3e5e7 -->
+    <color name="buttonStrokeDark">#666666</color>
     <color name="divideColorBlue">#254db4</color>
     <color name="divideColorClassic">#444444</color>
-    <color name="divideColorLight">#bbbbbb</color>
+    <color name="divideColorLight">#e3e5e7</color>
     <color name="divideColorPink">#fadbe9</color>
     <color name="divideColorPurple">#685772</color>
     <color name="divideColorRed">#932641</color>
@@ -77,14 +89,47 @@
     <color name="foreground_material_light">@android:color/black</color>
     <color name="fourthBackgroundColor">#626262</color>
     <color name="fourthBackgroundColorBlue">#00237c</color>
-    <color name="fourthBackgroundColorClassic">#00000000</color>
-    <color name="fourthBackgroundColorLight">#9d9d9d</color>
+    <!-- 经典主题第四层（CCTV 选集选中底/评论回复预览底/卡片菜单分隔线）：
+         同 thirdBackgroundColorClassic 情形，原 #00000000 全透明导致这些元素隐形（issue#156）；
+         取比 third(#2E1A24) 亮一档的暗紫，保持「层数越深越亮」的既有层级关系 -->
+    <color name="fourthBackgroundColorClassic">#3A2430</color>
+    <color name="fourthBackgroundColorLight">#e3e5e7</color>
     <color name="fourthBackgroundColorPink">#bb9dab</color>
     <color name="fourthBackgroundColorPurple">#392b42</color>
     <color name="fourthBackgroundColorRed">#5f0018</color>
     <color name="gray_600">#757575</color>
     <color name="grey">#cccccc</color>
-    <color name="highlightClassic">#88FB7299</color>
+    <!-- 经典主题焦点/按压反馈（colorControlHighlight）：原 #88FB7299 半透明粉与按钮常态底
+         #aaFB7299 仅差一档透明度，焦点落点肉眼无法分辨（issue#156）；提为实色粉对齐
+         白主题做法（colorControlHighlight=biliPink 实色），消费方均为焦点态指示器 -->
+    <color name="highlightClassic">#FB7299</color>
+    <!-- 焦点块样式（issue#179 方案B）：tint 底 + 左缘主题色条，六主题经
+         focusFillColor/focusEdgeColor 引用；文字颜色不随焦点变化。
+         黑/白主题用中性 tint（白10%/黑6%）；带色主题（蓝/经典/紫/红/粉）壁纸同色系，
+         中性 tint 在其上不可见、与选中态混淆（issue#179 验收反馈）——雾底改用主题色
+         半透明（36~40%），壁纸上一眼可见且与「选中=暗实色胶囊」拉开明暗色相双维度；
+         左条同步提亮一档（雾浓后条仍可辨）。文字对比按雾底合成色核算仍 ≥4:1 -->
+    <color name="focusFillDark">#1AFFFFFF</color>
+    <color name="focusFillLight">#0F000000</color>
+    <color name="focusFillBlue">#667F97D2</color>
+    <color name="focusFillClassic">#5CFB7299</color>
+    <color name="focusFillPurple">#66A78BB8</color>
+    <color name="focusFillRed">#66C4526E</color>
+    <!-- 粉主题（浅粉壁纸+深字）：粉雾会撞壁纸色相，用黑18%雾更稳；条用深粉与浅粉壁纸区分 -->
+    <color name="focusFillPink">#2E000000</color>
+    <color name="focusEdgePink">#E9618D</color>
+    <!-- 按压态：焦点底加深一档（issue#179 方案B，按下有压实感、松手回焦点态） -->
+    <color name="focusFillDarkPressed">#38FFFFFF</color>
+    <color name="focusFillLightPressed">#24000000</color>
+    <color name="focusFillBluePressed">#8C7F97D2</color>
+    <color name="focusFillClassicPressed">#7DFB7299</color>
+    <color name="focusFillPurplePressed">#8CA78BB8</color>
+    <color name="focusFillRedPressed">#8CC4526E</color>
+    <color name="focusFillPinkPressed">#40000000</color>
+    <color name="focusEdgeBlue">#A3BCE8</color>
+    <color name="focusEdgeDark">#BB86FC</color>
+    <color name="focusEdgePurple">#A78BB8</color>
+    <color name="focusEdgeRed">#C4526E</color>
     <color name="highlighted_text_material_dark">#6680cbc4</color>
     <color name="highlighted_text_material_light">#66009688</color>
     <color name="material_deep_teal_200">#80cbc4</color>
@@ -120,19 +165,19 @@
     <color name="subBackgroundColor">#232323</color>
     <color name="subBackgroundColorBlue">#002686</color>
     <color name="subBackgroundColorClassic">#44000000</color>
-    <color name="subBackgroundColorLight">#dfdfdf</color>
+    <color name="subBackgroundColorLight">#ffffff</color>
     <color name="subBackgroundColorPink">#d4b3c2</color>
     <color name="subBackgroundColorPurple">#42314c</color>
     <color name="subBackgroundColorRed">#6d001b</color>
     <color name="subTextColor">#cccccc</color>
-    <color name="subTextColorLight">#666666</color>
+    <color name="subTextColorLight">#61666d</color>
     <color name="switch_thumb_disabled_material_dark">#616161</color>
     <color name="switch_thumb_disabled_material_light">#bdbdbd</color>
     <color name="switch_thumb_normal_material_dark">#bdbdbd</color>
     <color name="switch_thumb_normal_material_light">#f1f1f1</color>
     <color name="systemBackgroundColor">#303030</color>
     <color name="systemBackgroundColorBlue">#002fa7</color>
-    <color name="systemBackgroundColorLight">#f0f0f0</color>
+    <color name="systemBackgroundColorLight">#f6f7f8</color>
     <color name="systemBackgroundColorPink">#f9d2e4</color>
     <color name="systemBackgroundColorPurple">#4d3a59</color>
     <color name="systemBackgroundColorRed">#800020</color>
@@ -143,7 +188,8 @@
     <color name="tab_highlightRed">#a04058</color>
     <color name="tab_normal">#999999</color>
     <color name="tab_normalBlue">#c8c7c5</color>
-    <color name="tab_normalLight">#898989</color>
+    <color name="buttonBackgroundLight">#f1f2f3</color>
+    <color name="tab_normalLight">#61666d</color>
     <color name="tab_normalPurple">#e1dad9</color>
     <color name="tab_normalRed">#dcd2c6</color>
     <color name="teal_200">#03dac5</color>
@@ -151,11 +197,14 @@
     <color name="textColor">#eeeeee</color>
     <color name="biliPink">#FB7299</color>
     <color name="biliBlue">#00A1D6</color>
-    <color name="focus_btn_text">#141414</color>
-    <color name="textColorLight">#111111</color>
+    <color name="textColorLight">#18191c</color>
     <color name="thirdBackgroundColor">#454545</color>
     <color name="thirdBackgroundColorBlue">#00288e</color>
-    <color name="thirdBackgroundColorClassic">#00000000</color>
+    <!-- 经典主题第三层（弹窗壳/用户卡片/设置行焦点底）：原为 #00000000 全透明，
+         issue#144(ccbbd12c) 把 dialog_background 等从静态色改成 ?attr/thirdBackgroundColor 后，
+         经典主题弹窗整块隐形、文字直接压在壁纸和列表上（issue#156 反馈「弹窗背景框呢」）。
+         其余五套主题此值均为不透明实色，此处补同语义暗紫黑，文字对比与主题色调兼顾 -->
+    <color name="thirdBackgroundColorClassic">#2E1A24</color>
     <color name="thirdBackgroundColorPink">#c4a6b4</color>
     <color name="thirdBackgroundColorPurple">#3c2d45</color>
     <color name="thirdBackgroundColorRed">#640019</color>

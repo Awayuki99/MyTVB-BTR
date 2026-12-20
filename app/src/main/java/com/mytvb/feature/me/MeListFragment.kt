@@ -9,6 +9,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.isVisible
+import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -21,6 +22,7 @@ import com.mytvb.model.video.HistoryVideoModel
 import com.mytvb.model.video.VideoModel
 import com.mytvb.ui.adapter.HistoryVideoAdapter
 import com.mytvb.ui.adapter.VideoAdapter
+import com.mytvb.ui.fragment.main.MainNavigationViewModel
 import com.mytvb.core.ui.base.BaseFragment
 import com.mytvb.core.ui.base.BaseListFragment
 import com.mytvb.core.ui.base.VideoRecyclerViewTuning
@@ -66,6 +68,7 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
     }
 
     private val appEventHub: AppEventHub by inject()
+    private val mainNavigationViewModel: MainNavigationViewModel by activityViewModels()
     private val viewModel: MeListViewModel by viewModel()
     private var videoAdapter: VideoAdapter? = null
     private var historyAdapter: HistoryVideoAdapter? = null
@@ -348,6 +351,16 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
                         // 屏蔽焦点（tab 上按 DOWN 无反应）。BLOCK 的生命周期收敛为
                         // 加载窗口，此处所有路径必经，统一解锁。
                         binding.recyclerView.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                        // 历史翻页开关同款兜底：loadData() 对首页刷新先置 false，正常
+                        // 由首帧/落地回调恢复，但 ViewModel 签名去重跳过时 StateFlow 不
+                        // 重发、UI 收不到补偿点（如 2 秒内两次刷新、第二次 payload 全同），
+                        // 开关永久锁死、触底加载全被守卫挡死——列表卡在 20 个。loading
+                        // 回落是所有分支（正常/跳过/失败）必经之路，在此统一恢复。
+                        if (type == TYPE_HISTORY && currentPage <= 1 &&
+                            (historyAdapter?.contentCount() ?: 0) > 0
+                        ) {
+                            allowHistoryLoadMore = true
+                        }
                     }
                     val hasData = hasContentItems()
                     binding.progressBar.visibility = if (loading && !hasData) View.VISIBLE else View.GONE
@@ -397,6 +410,22 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
                         }
 
                         else -> Unit
+                    }
+                }
+            }
+        }
+
+        // 菜单键 = 刷新（对齐首页 tab 页：MENU 即刷新键）。原 MeFragment 宿主经
+        // HostEvent(KEY_MENU_PRESS) 派发的链路已移除，并入首页个人页签后由本页自订阅承接；
+        // 两种宿主下行为一致（MeFragment 已删对应 dispatch，不会双发）。
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                mainNavigationViewModel.events.collectLatest { event ->
+                    if (isHidden || !isVisible) {
+                        return@collectLatest
+                    }
+                    if (event is MainNavigationViewModel.Event.MenuPressed && !viewModel.loading.value) {
+                        refresh()
                     }
                 }
             }
@@ -759,6 +788,12 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
             TYPE_HISTORY -> {
                 // 重复 payload 被跳过：静默刷新若已应用/无 diff，标志到此为止，别劫持下次正常刷新
                 pendingSilentHistoryRefresh = false
+                // 本次刷新没走 FirstScreenRenderer（onFirstFrame/追加回调都不会执行），
+                // loadData() 开头置 false 的翻页开关必须在此恢复，否则列表永久锁死在
+                // 当前页数，触底加载入口全被守卫挡死（issue#131 偶发只显示 20 个）
+                if ((historyAdapter?.contentCount() ?: 0) > 0) {
+                    allowHistoryLoadMore = true
+                }
                 if (pendingHistoryScrollToTop) {
                     pendingHistoryScrollToTop = false
                     scrollHistoryListToTopAfterRefresh()
@@ -1027,7 +1062,8 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
 
     private fun focusTopTab(): Boolean {
         // UP 顶行落"当前选中的二级 tab"（不切页），与首页一致
-        return (parentFragment as? MeFragment)?.focusSelectedTabFromContent() == true
+        // （宿主可能是 MeFragment 或并入个人页签的 HomeFragment，走 SecondaryTabHost 接口）
+        return (parentFragment as? com.mytvb.core.ui.tab.SecondaryTabHost)?.focusSelectedTabFromContent() == true
     }
 
     /** tab 栏 DOWN 的落点：就近聚焦（锚点优先），位置保持不动，半截轻滚补齐。 */
@@ -1086,11 +1122,11 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
     }
 
     private fun switchToPrevMeTab(): Boolean {
-        return (parentFragment as? MeFragment)?.switchAdjacentTabFromContentEdge(-1) == true
+        return (parentFragment as? com.mytvb.core.ui.tab.SecondaryTabHost)?.switchAdjacentTabFromContentEdge(-1) == true
     }
 
     private fun switchToNextMeTab(): Boolean {
-        return (parentFragment as? MeFragment)?.switchAdjacentTabFromContentEdge(1) == true
+        return (parentFragment as? com.mytvb.core.ui.tab.SecondaryTabHost)?.switchAdjacentTabFromContentEdge(1) == true
     }
 
     private fun restoreContentFocus() {
@@ -1284,6 +1320,16 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
     override fun onDestroyView() {
         tvFocusController?.release()
         tvFocusController = null
+        binding.recyclerView.adapter = null
+        binding.recyclerView.layoutManager = null
+        binding.recyclerContinuation.adapter = null
+        binding.recyclerContinuation.layoutManager = null
+        historyAdapter?.clear()
+        historyAdapter = null
+        videoAdapter?.clear()
+        videoAdapter = null
+        continuationAdapter = null
+        swipeRefreshLayout = null
         super.onDestroyView()
     }
 

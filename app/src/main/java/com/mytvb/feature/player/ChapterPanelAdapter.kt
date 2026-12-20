@@ -1,5 +1,7 @@
 package com.mytvb.feature.player
 
+import com.mytvb.core.ui.video.resolveThemedTextColor
+
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -53,7 +55,7 @@ class ChapterPanelAdapter(
     ) : RecyclerView.ViewHolder(binding.root) {
 
         private val pinkColor = ContextCompat.getColor(binding.root.context, R.color.pink)
-        private val defaultTitleColor = ContextCompat.getColor(binding.root.context, R.color.textColor)
+        private val defaultTitleColor = resolveThemedTextColor(binding.root.context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
 
         fun bind(
             item: ViewPoint,
@@ -69,17 +71,26 @@ class ChapterPanelAdapter(
                 range
             }
             if (item.img.isNotBlank()) {
-                ImageLoader.load(binding.imageChapterThumb, item.img)
+                // 章节缩略图 280×158dip ≈ 16:9 视频截图：走视频封面链路（CDN 16:9 质量档 + RGB_565），
+                // placeholder=0 保持原灰块占位、priority 保持 NORMAL，观感不变
+                ImageLoader.loadVideoCover(
+                    imageView = binding.imageChapterThumb,
+                    url = item.img,
+                    placeholder = 0,
+                    error = 0,
+                    priority = ImageLoader.Priority.NORMAL
+                )
             } else {
                 ImageLoader.clear(binding.imageChapterThumb)
             }
             if (isCurrent) {
                 binding.iconPlaying.visibility = View.VISIBLE
-                ImageLoader.loadDrawableRes(binding.iconPlaying, R.drawable.playing)
+                binding.iconPlaying.setBarColor(pinkColor)
+                binding.iconPlaying.setPlaying(true)
                 binding.textTitle.setTextColor(pinkColor)
             } else {
                 binding.iconPlaying.visibility = View.GONE
-                ImageLoader.clear(binding.iconPlaying)
+                binding.iconPlaying.setPlaying(false)
                 binding.textTitle.setTextColor(defaultTitleColor)
             }
             binding.root.isSelected = isCurrent

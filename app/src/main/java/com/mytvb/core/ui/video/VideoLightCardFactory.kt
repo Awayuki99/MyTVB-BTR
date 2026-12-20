@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -19,7 +20,6 @@ import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.widget.ImageView
 import androidx.core.content.ContextCompat
 import com.mytvb.R
@@ -27,7 +27,7 @@ import com.mytvb.core.common.log.AppLog
 import com.mytvb.core.common.log.VideoCardPerfLogger
 import com.mytvb.core.ui.base.UiScale
 import com.mytvb.core.ui.base.UiTextScale
-import pl.droidsonroids.gif.GifDrawable
+import com.mytvb.core.ui.view.PlayingEqualizerDrawable
 import kotlin.math.ceil
 
 /**
@@ -39,12 +39,17 @@ enum class VideoCardCoverRatio(val aspectWidth: Int, val aspectHeight: Int) {
     POSTER_4_5(4, 5)
 }
 
+/** B 站内容角标官方底色（2026-12 官方高清取样 #8A2A4A）：封面 overlay 与历史页 adapter 共用 */
+internal val VIDEO_BADGE_COLOR_OFFICIAL = 0xFF8A2A4A.toInt()
+
 object VideoLightCardFactory {
 
     fun create(
         parent: ViewGroup,
         source: String = "VideoLightCard.flat",
-        coverRatio: VideoCardCoverRatio = VideoCardCoverRatio.LANDSCAPE_16_9
+        coverRatio: VideoCardCoverRatio = VideoCardCoverRatio.LANDSCAPE_16_9,
+        /** 底部渐变带高度占封面高度比例（竖版卡调大，见 [VideoCoverMetaOverlayView]）。 */
+        coverMetaGradientRatio: Float = 0f
     ): VideoCardViews {
         val context = parent.context
         val metrics = LightCardMetrics.get(context)
@@ -74,7 +79,7 @@ object VideoLightCardFactory {
         root.addView(imageView)
         root.imageView = imageView
 
-        val coverMetaOverlay = VideoCoverMetaOverlayView(context)
+        val coverMetaOverlay = VideoCoverMetaOverlayView(context, gradientHeightRatio = coverMetaGradientRatio)
         root.addView(coverMetaOverlay)
         root.coverMetaOverlay = coverMetaOverlay
 
@@ -89,6 +94,7 @@ object VideoLightCardFactory {
         }
         root.addView(textLayer)
         root.textLayer = textLayer
+        root.focusTextLayer = textLayer
 
         return VideoCardViews(
             root = root,
@@ -144,7 +150,10 @@ class VideoCardProgressView @JvmOverloads constructor(
 
 class VideoCoverMetaOverlayView @JvmOverloads constructor(
     context: Context,
-    attrs: AttributeSet? = null
+    attrs: AttributeSet? = null,
+    /** 底部渐变带高度占封面高度比例；0=用 metrics 固定 px70（16:9 矮卡观感基准）。
+     *  竖版 4:5 海报（红果）图高约 2 倍于 16:9，固定 px70 只罩一小条，传 ~0.22 罩住热度行。 */
+    private val gradientHeightRatio: Float = 0f
 ) : View(context, attrs) {
 
     private var metrics = LightCardMetrics.get(context)
@@ -153,7 +162,9 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     private val gradientClipPath = Path()
     private val gradientClipRect = RectF()
     private val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = ContextCompat.getColor(context, R.color.textColor)
+        // meta 行压在封面恒黑 scrim 上（rebuildCoverGradient），不随主题变色：
+        // 主题 textColorPrimary 在白/粉主题解析成近黑 #18191C，深色封面下不可见（issue#166）
+        color = 0xFFFFFFFF.toInt()
         textSize = metrics.metaTextSize
     }
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -170,10 +181,32 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     private var durationText: CharSequence = ""
     private var showPlayCount = false
     private var showDanmakuCount = false
+
+    /** playCount 槽位用火焰热度图标（红果卡片官方同款）；false=B 站播放三角，默认路径。 */
+    private var useHeatIcon = false
     private var showInteractionBadge = false
     private var showChargeBadge = false
+
+    /** 联合投稿「合作」胶囊标（issue#157）：仅搜索/UP 空间投稿等原生下发合作字段的列表传 true */
+    private var showCoopBadge = false
     private var typeBadgeText: String = ""
     private var typeBadgeColor: Int = TYPE_BADGE_COLOR_DEFAULT
+
+    /** 左上角标位（红果榜单排名等），贴卡片左上边缘（flush）。 */
+    private var rankBadgeText: String = ""
+    private var rankBadgeColor: Int = TYPE_BADGE_COLOR_DEFAULT
+
+    /** 左上角标文字色（金银铜浅底配深字；默认白字兼容 B 站历史/直播路径）。 */
+    private var rankBadgeTextColor: Int = Color.WHITE
+
+    /** 右上角标链（贴角）：季数标签「第 N 季」最贴角，状态标签在其左。 */
+    private var seasonBadgeText: String = ""
+    private var seasonBadgeColor: Int = TYPE_BADGE_COLOR_DEFAULT
+    private var statusBadgeText: String = ""
+    private var statusBadgeColor: Int = TYPE_BADGE_COLOR_DEFAULT
+
+    /** 右上状态标文字色（红果首发白底红字；默认白字）。 */
+    private var statusBadgeTextColor: Int = Color.WHITE
     private var progressMax = 100
     private var progressValue = 0
     private var showProgress = false
@@ -193,16 +226,31 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     }
 
     private fun rebuildCoverGradient(w: Int, h: Int) {
-        val top = (h - metrics.coverGradientHeight).coerceAtLeast(0).toFloat()
-        gradientPaint.shader = LinearGradient(
-            0f,
-            top,
-            0f,
-            h.toFloat(),
-            Color.TRANSPARENT,
-            0xAA000000.toInt(),
-            Shader.TileMode.CLAMP
-        )
+        val gradH = if (gradientHeightRatio > 0f) {
+            (h * gradientHeightRatio).toInt()
+        } else {
+            metrics.coverGradientHeight
+        }
+        val top = (h - gradH).coerceAtLeast(0).toFloat()
+        gradientPaint.shader = if (gradientHeightRatio > 0f) {
+            // 竖版海报三色 scrim：顶部 0 全透明渐入 → 55% 处 35% 黑缓升 → 底部 79% 黑护住文字
+            LinearGradient(
+                0f, top, 0f, h.toFloat(),
+                intArrayOf(0x00000000, 0x5A000000.toInt(), 0xC8000000.toInt()),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        } else {
+            LinearGradient(
+                0f,
+                top,
+                0f,
+                h.toFloat(),
+                Color.TRANSPARENT,
+                0xAA000000.toInt(),
+                Shader.TileMode.CLAMP
+            )
+        }
         gradientClipRect.set(0f, 0f, w.toFloat(), h.toFloat())
         gradientClipPath.reset()
         gradientClipPath.addRoundRect(
@@ -233,27 +281,50 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     fun bind(
         playCountText: CharSequence? = this.playCountText,
         showPlayCount: Boolean = this.showPlayCount,
+        useHeatIcon: Boolean = this.useHeatIcon,
         danmakuText: CharSequence? = this.danmakuText,
         showDanmakuCount: Boolean = this.showDanmakuCount,
         durationText: CharSequence? = this.durationText,
         showInteractionBadge: Boolean = this.showInteractionBadge,
         showChargeBadge: Boolean = this.showChargeBadge,
+        showCoopBadge: Boolean = this.showCoopBadge,
         typeBadgeText: CharSequence? = this.typeBadgeText,
-        typeBadgeColor: Int = this.typeBadgeColor
+        typeBadgeColor: Int = this.typeBadgeColor,
+        rankBadgeText: CharSequence? = this.rankBadgeText,
+        rankBadgeColor: Int = this.rankBadgeColor,
+        rankBadgeTextColor: Int = this.rankBadgeTextColor,
+        seasonBadgeText: CharSequence? = this.seasonBadgeText,
+        seasonBadgeColor: Int = this.seasonBadgeColor,
+        statusBadgeText: CharSequence? = this.statusBadgeText,
+        statusBadgeColor: Int = this.statusBadgeColor,
+        statusBadgeTextColor: Int = this.statusBadgeTextColor
     ) {
         val nextPlayCount = playCountText?.toString().orEmpty()
         val nextDanmaku = danmakuText?.toString().orEmpty()
         val nextDuration = durationText?.toString().orEmpty()
         val nextTypeBadge = typeBadgeText?.toString().orEmpty()
+        val nextRankBadge = rankBadgeText?.toString().orEmpty()
+        val nextSeasonBadge = seasonBadgeText?.toString().orEmpty()
+        val nextStatusBadge = statusBadgeText?.toString().orEmpty()
         if (TextUtils.equals(this.playCountText, nextPlayCount) &&
             TextUtils.equals(this.danmakuText, nextDanmaku) &&
             TextUtils.equals(this.durationText, nextDuration) &&
             TextUtils.equals(this.typeBadgeText, nextTypeBadge) &&
             this.typeBadgeColor == typeBadgeColor &&
+            TextUtils.equals(this.rankBadgeText, nextRankBadge) &&
+            this.rankBadgeColor == rankBadgeColor &&
+            this.rankBadgeTextColor == rankBadgeTextColor &&
+            TextUtils.equals(this.seasonBadgeText, nextSeasonBadge) &&
+            this.seasonBadgeColor == seasonBadgeColor &&
+            TextUtils.equals(this.statusBadgeText, nextStatusBadge) &&
+            this.statusBadgeColor == statusBadgeColor &&
+            this.statusBadgeTextColor == statusBadgeTextColor &&
             this.showPlayCount == showPlayCount &&
             this.showDanmakuCount == showDanmakuCount &&
             this.showInteractionBadge == showInteractionBadge &&
-            this.showChargeBadge == showChargeBadge
+            this.showChargeBadge == showChargeBadge &&
+            this.showCoopBadge == showCoopBadge &&
+            this.useHeatIcon == useHeatIcon
         ) {
             return
         }
@@ -262,10 +333,20 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
         this.durationText = nextDuration
         this.typeBadgeText = nextTypeBadge
         this.typeBadgeColor = typeBadgeColor
+        this.rankBadgeText = nextRankBadge
+        this.rankBadgeColor = rankBadgeColor
+        this.rankBadgeTextColor = rankBadgeTextColor
+        this.seasonBadgeText = nextSeasonBadge
+        this.seasonBadgeColor = seasonBadgeColor
+        this.statusBadgeText = nextStatusBadge
+        this.statusBadgeColor = statusBadgeColor
+        this.statusBadgeTextColor = statusBadgeTextColor
         this.showPlayCount = showPlayCount
         this.showDanmakuCount = showDanmakuCount
         this.showInteractionBadge = showInteractionBadge
         this.showChargeBadge = showChargeBadge
+        this.showCoopBadge = showCoopBadge
+        this.useHeatIcon = useHeatIcon
         badgeFitDirty = true
         invalidate()
     }
@@ -335,7 +416,7 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
         val iconTop = centerY - iconSize / 2f
         var x = metrics.coverMetaStart.toFloat()
         if (showPlayCount && playCountText.isNotBlank()) {
-            drawIconScaled(canvas, assets.playCountIcon, x, iconTop, iconSize)
+            drawIconScaled(canvas, if (useHeatIcon) assets.heatIcon else assets.playCountIcon, x, iconTop, iconSize)
             x += iconSize + metrics.metaTextStart * badgeFitScale
             x = drawMetaText(canvas, playCountText, x, centerY) + metrics.metaGroupGap * badgeFitScale
         }
@@ -381,29 +462,120 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     private fun drawBadges(canvas: Canvas) {
         var right = width - metrics.badgeEnd.toFloat()
         val top = metrics.badgeTop.toFloat()
-        if (showChargeBadge) {
-            right = drawBadge(canvas, context.getString(R.string.core_badge_charge_exclusive), right, top, 0xFFF6A11B.toInt()) - metrics.badgeGap
+        // 左上 flush 角标（红果榜单排名/状态标签），贴卡片左上边缘
+        if (rankBadgeText.isNotBlank()) {
+            drawBadgeFlushLeft(canvas, rankBadgeText, rankBadgeColor, rankBadgeTextColor)
+        }
+        // 右上 flush 角标链：季数贴角，状态标签在其左；与 B 站缎带链不同卡（红果/红果路径互斥）
+        var flushRight = width.toFloat()
+        if (seasonBadgeText.isNotBlank()) {
+            flushRight = drawBadgeFlushRight(canvas, seasonBadgeText, flushRight, seasonBadgeColor) - metrics.badgeGap
+        }
+        if (statusBadgeText.isNotBlank()) {
+            drawBadgeFlushRight(canvas, statusBadgeText, flushRight, statusBadgeColor, statusBadgeTextColor)
+        }
+        // B 站内容角标（官方动态流同款：深玫红圆角矩形、右上浮层位，充电专属带白色闪电）：
+        // 类型标最右，充电/合作/互动依次向左。动态流 v1 已把「合作视频」并入 typeBadgeText，
+        // 布尔兜底与文本标重复时跳过防双标
+        val chargeBadgeText = context.getString(R.string.core_badge_charge_exclusive)
+        val coopBadgeText = context.getString(R.string.core_badge_coop_video)
+        if (typeBadgeText.isNotBlank()) {
+            right = drawBadge(canvas, typeBadgeText, right, top, typeBadgeColor) - metrics.badgeGap
+        }
+        if (showChargeBadge && typeBadgeText != chargeBadgeText) {
+            right = drawBadge(canvas, chargeBadgeText, right, top, BADGE_COLOR_OFFICIAL, showFlash = true) - metrics.badgeGap
+        }
+        if (showCoopBadge && typeBadgeText != coopBadgeText) {
+            right = drawBadge(canvas, coopBadgeText, right, top, BADGE_COLOR_OFFICIAL) - metrics.badgeGap
         }
         if (showInteractionBadge) {
-            right = drawBadge(canvas, context.getString(R.string.core_badge_interaction), right, top, 0xFFFB7299.toInt()) - metrics.badgeGap
-        }
-        // 类型角标（历史记录「国创/电视剧/番剧…」与直播「直播中/未开播」），
-        // 对齐官方：粉底白字（未开播灰底），排在功能角标左侧
-        if (typeBadgeText.isNotBlank()) {
-            drawBadge(canvas, typeBadgeText, right, top, typeBadgeColor)
+            drawBadge(canvas, context.getString(R.string.core_badge_interaction), right, top, BADGE_COLOR_OFFICIAL)
         }
     }
 
-    private fun drawBadge(canvas: Canvas, text: String, right: Float, top: Float, color: Int): Float {
+    /** 左上贴角标签：左上/左下直角贴边，右侧两角圆角；[textColor] 支持浅底深字。 */
+    private fun drawBadgeFlushLeft(canvas: Canvas, text: String, color: Int, textColor: Int = Color.WHITE) {
         val fm = badgeTextPaint.fontMetrics
         val textWidth = badgeTextPaint.measureText(text)
-        val badgeWidth = textWidth + metrics.px8 * 2
+        val w = textWidth + metrics.px8 * 2
+        val h = ceil((fm.bottom - fm.top).toDouble()).toFloat() + metrics.px3 * 2
+        // 对角圆角设计：左上圆（对齐封面圆角，盖在封面上不突出直角）+ 右下圆；右上/左下直角贴边
+        val r = metrics.badgeFlushRadius.toFloat().coerceAtMost(h / 2f)
+        val path = Path()
+        path.moveTo(0f, r)
+        path.quadTo(0f, 0f, r, 0f)
+        path.lineTo(w, 0f)
+        path.lineTo(w, h - r)
+        path.quadTo(w, h, w - r, h)
+        path.lineTo(0f, h)
+        path.close()
+        badgePaint.color = color
+        canvas.drawPath(path, badgePaint)
+        // 右上角标链共用 badgeTextPaint，画完必须恢复白字防污染
+        badgeTextPaint.color = textColor
+        canvas.drawText(text, metrics.px8.toFloat(), metrics.px3.toFloat() - fm.top, badgeTextPaint)
+        badgeTextPaint.color = Color.WHITE
+    }
+
+    /** 右上贴角标签：右上/右下直角贴边，左侧两角圆角；返回左边界（供链式排布）。
+     *  [textColor] 默认白字，浅底标（红果首发白底红字）画完恢复白防污染。 */
+    private fun drawBadgeFlushRight(
+        canvas: Canvas,
+        text: String,
+        rightEdge: Float,
+        color: Int,
+        textColor: Int = Color.WHITE
+    ): Float {
+        val fm = badgeTextPaint.fontMetrics
+        val textWidth = badgeTextPaint.measureText(text)
+        val w = textWidth + metrics.px8 * 2
+        val h = ceil((fm.bottom - fm.top).toDouble()).toFloat() + metrics.px3 * 2
+        val left = rightEdge - w
+        // 对角圆角镜像：右上圆（对齐封面）+ 左下圆；左上/右下直角贴边
+        val r = metrics.badgeFlushRadius.toFloat().coerceAtMost(h / 2f)
+        val path = Path()
+        path.moveTo(0f, 0f)
+        path.lineTo(w - r, 0f)
+        path.quadTo(w, 0f, w, r)
+        path.lineTo(w, h)
+        path.lineTo(r, h)
+        path.quadTo(0f, h, 0f, h - r)
+        path.close()
+        path.offset(left, 0f)
+        badgePaint.color = color
+        canvas.drawPath(path, badgePaint)
+        badgeTextPaint.color = textColor
+        canvas.drawText(text, left + metrics.px8, metrics.px3.toFloat() - fm.top, badgeTextPaint)
+        badgeTextPaint.color = Color.WHITE
+        return left
+    }
+
+    /** B 站内容角标（官方动态流同款深玫红圆角矩形）：右上浮层位，返回左边界供链式排布。
+     *  [showFlash] 时文字左侧画白色闪电（充电专属官方同款）。 */
+    private fun drawBadge(canvas: Canvas, text: String, right: Float, top: Float, color: Int, showFlash: Boolean = false): Float {
+        val fm = badgeTextPaint.fontMetrics
+        val textWidth = badgeTextPaint.measureText(text)
+        val flashSize = if (showFlash) (fm.bottom - fm.top) * FLASH_ICON_RATIO else 0f
+        val badgeWidth = textWidth + metrics.px8 * 2 + flashSize + if (showFlash) metrics.px4.toFloat() else 0f
         val badgeHeight = ceil((fm.bottom - fm.top).toDouble()).toFloat() + metrics.px3 * 2
         val left = right - badgeWidth
         badgeRect.set(left, top, right, top + badgeHeight)
         badgePaint.color = color
         canvas.drawRoundRect(badgeRect, metrics.badgeRadius.toFloat(), metrics.badgeRadius.toFloat(), badgePaint)
-        canvas.drawText(text, left + metrics.px8, top + metrics.px3 - fm.top, badgeTextPaint)
+        var textX = left + metrics.px8
+        if (showFlash) {
+            val savedColor = badgePaint.color
+            badgePaint.color = Color.WHITE
+            canvas.save()
+            canvas.translate(textX, top + (badgeHeight - flashSize) / 2f)
+            val scale = flashSize / FLASH_PATH_BOX
+            canvas.scale(scale, scale)
+            canvas.drawPath(FLASH_BADGE_PATH, badgePaint)
+            canvas.restore()
+            badgePaint.color = savedColor
+            textX += flashSize + metrics.px4
+        }
+        canvas.drawText(text, textX, top + metrics.px3 - fm.top, badgeTextPaint)
         return left
     }
 
@@ -438,12 +610,35 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     private companion object {
         // 官方历史记录观看进度条同款 B 站粉
         private const val PLAYER_PROGRESS_COLOR = 0xFFFB7299.toInt()
-        private val TYPE_BADGE_COLOR_DEFAULT = 0xFFFB7299.toInt()
+
+        /** B 站内容角标官方底色（合作视频/充电专属/动态视频/互动等） */
+        private val BADGE_COLOR_OFFICIAL = VIDEO_BADGE_COLOR_OFFICIAL
+        private val TYPE_BADGE_COLOR_DEFAULT = BADGE_COLOR_OFFICIAL
+
+        /** 充电专属闪电图标高占角标文字行高比例（官方约 0.6） */
+        private const val FLASH_ICON_RATIO = 0.62f
+
+        /** 闪电矢量原始坐标盒（24x24 标准图标栅格） */
+        private const val FLASH_PATH_BOX = 24f
+
+        /** 充电专属闪电（白色，绘制时按角标行高缩放平移） */
+        private val FLASH_BADGE_PATH = Path().apply {
+            moveTo(7f, 2f)
+            lineTo(7f, 13f)
+            lineTo(10f, 13f)
+            lineTo(10f, 22f)
+            lineTo(17f, 10f)
+            lineTo(13f, 10f)
+            lineTo(17f, 2f)
+            close()
+        }
     }
 
     private class OverlayAssets(
         val playCountIcon: Bitmap,
-        val danmakuIcon: Bitmap
+        val danmakuIcon: Bitmap,
+        /** 热度火焰图标（红果底部行官方同款，橙色 tint），useHeatIcon 时替代播放三角。 */
+        val heatIcon: Bitmap
     ) {
         companion object {
             private val cache = java.util.WeakHashMap<android.content.res.Resources, MutableMap<Int, OverlayAssets>>()
@@ -455,15 +650,17 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
                     return bySize.getOrPut(iconSize) {
                         OverlayAssets(
                             playCountIcon = loadBitmap(context, R.drawable.ic_video_play_count, iconSize),
-                            danmakuIcon = loadBitmap(context, R.drawable.ic_video_danmaku, iconSize)
+                            danmakuIcon = loadBitmap(context, R.drawable.ic_video_danmaku, iconSize),
+                            heatIcon = loadBitmap(context, R.drawable.ic_hot, iconSize, tint = 0xFFFF6A2B.toInt())
                         )
                     }
                 }
             }
 
-            private fun loadBitmap(context: Context, resId: Int, size: Int): Bitmap {
+            private fun loadBitmap(context: Context, resId: Int, size: Int, tint: Int? = null): Bitmap {
                 val drawable = ContextCompat.getDrawable(context, resId)
                     ?: return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                if (tint != null) drawable.setTint(tint)
                 return drawable.toBitmap(size, size)
             }
 
@@ -478,15 +675,53 @@ class VideoCoverMetaOverlayView @JvmOverloads constructor(
     }
 }
 
+/** 解析当前主题文字色（白主题黑字/深色系白字）；解析不到回落深色系旧值。 */
+internal fun resolveThemedTextColor(context: Context, attr: Int, fallback: Int): Int {
+    val value = TypedValue()
+    if (!context.theme.resolveAttribute(attr, value, true)) return fallback
+    return if (value.resourceId != 0) ContextCompat.getColor(context, value.resourceId) else value.data
+}
+
+/** 主题是否浅色（backgroundColor 亮度 >0.5）；解析失败/透明（经典主题）按深色处理。 */
+internal fun isLightTheme(context: Context): Boolean {
+    val value = TypedValue()
+    if (!context.theme.resolveAttribute(com.mytvb.R.attr.backgroundColor, value, true)) return false
+    val bg = value.data and 0xFFFFFF
+    val luminance =
+        (0.299 * (bg shr 16 and 0xFF) + 0.587 * (bg shr 8 and 0xFF) + 0.114 * (bg and 0xFF)) / 255.0
+    return luminance > 0.5
+}
+
 class VideoCardTextLayerView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
     private var metrics = LightCardMetrics.get(context)
-    private val defaultTitleColor = ContextCompat.getColor(context, R.color.textColor)
-    private val ownerTextColor = ContextCompat.getColor(context, R.color.subTextColor)
+    // 标题/UP主行随主题文字色（issue#144：写死 R.color.textColor 在白主题下白底白字不可见）；
+    // 深色浮层（播放器内推荐面板）按 applySurfaceColors 覆写为恒浅色（issue#176）
+    private var defaultTitleColor =
+        resolveThemedTextColor(context, android.R.attr.textColorPrimary, fallback = 0xFFEEEEEE.toInt())
+    private var ownerTextColor =
+        resolveThemedTextColor(context, android.R.attr.textColorSecondary, fallback = 0xFFCCCCCC.toInt())
+    // 聚焦卡整卡铺 ?attr/colorControlHighlight 彩色底，文字恒白保证对比（对齐主钮白字惯例）
+    private val focusedTextColor = 0xFFFFFFFF.toInt()
+    private val lightTheme = isLightTheme(context)
+    // 聚焦底是否为亮实色（经典/白/粉的 colorControlHighlight=#FB7299 实色粉；蓝黑紫红为半透明紫）：
+    // 亮实色聚焦底上推荐理由/已关注橙字不可读 → 聚焦切「白字+暗胶囊底」（经典主题实测 issue#179 追注）
+    private val highlightSolidLight = run {
+        val tv = TypedValue()
+        if (!context.theme.resolveAttribute(androidx.appcompat.R.attr.colorControlHighlight, tv, true)) false
+        else {
+            val c = tv.data
+            val alpha = c ushr 24 and 0xFF
+            val lum = (0.299 * (c shr 16 and 0xFF) + 0.587 * (c shr 8 and 0xFF) + 0.114 * (c and 0xFF)) / 255.0
+            alpha == 0xFF && lum > 0.5
+        }
+    }
     private var assets = TextLayerAssets.get(context, metrics, ownerTextColor)
+    // assets 当前 tint（UP图标跟随UP主行文字色：聚焦恒白/未聚焦主题色，applyFocusTextColor 切换）
+    private var assetsTint = ownerTextColor
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = defaultTitleColor
         textSize = metrics.titleTextSize
@@ -496,10 +731,14 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         color = ownerTextColor
         textSize = metrics.ownerTextSize
     }
-    // 官方推荐理由标签配色（对齐官方 App：暖橙深底 + 橙红字，无描边）
+    // 官方推荐理由标签配色（对齐官方 App：暖橙深底 + 橙红字，无描边）。
+    // 聚焦卡=粉色高亮底：橙字与粉底相邻色不可读（用户实测），聚焦时标签切
+    // 「暗胶囊+白字」，applyFocusTextColor 按焦点态切换 fill/text 两支画笔。
     private val badgeAccentColor = 0xFFFF8024.toInt()
+    private val badgeFillColorNormal = 0x40FF8024.toInt()
+    private val badgeFillColorFocused = 0x33000000.toInt()
     private val badgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x40FF8024
+        color = badgeFillColorNormal
     }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = badgeAccentColor
@@ -533,19 +772,13 @@ class VideoCardTextLayerView @JvmOverloads constructor(
     private var titleScrollOffset = 0f
     private var titleScrollCycleStartElapsedMs = 0L
 
-    private val cardFocusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
-        setTitleScrollEnabled(isFocusOnThisCard(newFocus))
-    }
-
     private val titleScrollRunnable = Runnable { tickTitleScroll() }
 
-    // “正在播放” GIF 动画。GIF 在自定义 Canvas 绘制模式下默认只画首帧，
-    // 这里持有 GifDrawable 并通过它的帧回调驱动重绘，让动图真正动起来。
-    private var playingDrawable: GifDrawable? = null
+    // “正在播放”手绘波形动效：挂 callback 驱动自定义 Canvas 逐帧重绘。
+    private var playingDrawable: PlayingEqualizerDrawable? = null
     private val playingAnimCallback by lazy {
         object : Drawable.Callback {
             override fun invalidateDrawable(d: Drawable) {
-                // GIF 每推进一帧会回调这里，触发 View 重绘以画出下一帧。
                 invalidate()
             }
 
@@ -554,36 +787,32 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         }
     }
 
-    private fun ensurePlayingDrawable(): GifDrawable? {
+    private fun ensurePlayingDrawable(): PlayingEqualizerDrawable {
         playingDrawable?.let { return it }
-        val d = runCatching { GifDrawable(resources, R.drawable.playing) }.getOrNull() ?: return null
+        val d = PlayingEqualizerDrawable.fromThemeAccent(context)
         d.callback = playingAnimCallback
         playingDrawable = d
         return d
     }
 
     private fun updatePlayingAnimation() {
-        val d = ensurePlayingDrawable()
         if (playing && isAttachedToWindow) {
-            d?.start()
+            ensurePlayingDrawable().start()
         } else {
-            d?.stop()
+            playingDrawable?.stop()
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         updatePlayingAnimation()
-        viewTreeObserver.addOnGlobalFocusChangeListener(cardFocusListener)
+        onCardFocusChanged(isCardFocused())
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         playingDrawable?.stop()
         setTitleScrollEnabled(false)
-        if (viewTreeObserver.isAlive) {
-            viewTreeObserver.removeOnGlobalFocusChangeListener(cardFocusListener)
-        }
     }
 
     fun setTitle(
@@ -603,9 +832,9 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         playing = isPlaying
         titleColor = color
         titlePaint.color = color
-        // 换标题/播放态变化：复位滚动（新标题若仍超长且焦点在本卡，下一帧焦点
-        // 监听不会再来，这里按当前焦点态重新评估）
-        setTitleScrollEnabled(isFocusOnThisCard(isFocusedCardView()))
+        // 换标题/播放态变化：复位滚动（新标题若仍超长且焦点在本卡，这里按
+        // 当前焦点态重新评估）
+        setTitleScrollEnabled(isCardFocused())
         clearTitleCache()
         if (layoutMayChange) {
             requestLayout()
@@ -622,6 +851,22 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         invalidate()
     }
 
+    /**
+     * 深色浮层与普通页面间复用时刷新文字色（issue#176）：白/粉主题下主题解析出的
+     * 深色文字叠播放器深底不可见，播放器内推荐面板传恒浅色，普通页面传主题解析色。
+     * 共享池 holder 跨页复用，调用方需在每次 bind 时刷新；色未变时直接跳过。
+     */
+    fun applySurfaceColors(titleColor: Int, ownerColor: Int) {
+        if (defaultTitleColor == titleColor && ownerTextColor == ownerColor) return
+        defaultTitleColor = titleColor
+        ownerTextColor = ownerColor
+        titlePaint.color = titleColor
+        ownerPaint.color = ownerColor
+        assets = TextLayerAssets.get(context, metrics, ownerColor)
+        assetsTint = ownerColor
+        invalidate()
+    }
+
     /** 密度/档位漂移自愈（issue#102），同 [VideoCoverMetaOverlayView.applyMetrics]。 */
     internal fun applyMetrics(next: LightCardMetrics) {
         if (next === metrics) return
@@ -630,6 +875,7 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         ownerPaint.textSize = next.ownerTextSize
         badgeTextPaint.textSize = next.badgeTextSize
         assets = TextLayerAssets.get(context, next, ownerTextColor)
+        assetsTint = ownerTextColor
         setTitleScrollEnabled(false)
         clearTitleCache()
         invalidate()
@@ -714,43 +960,87 @@ class VideoCardTextLayerView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        applyFocusTextColor()
         drawTitle(canvas)
         drawOwnerRow(canvas)
+    }
+
+    /** 标题/UP主行按焦点状态取色：聚焦=彩色高亮底上恒白，未聚焦=主题文字色；色值有变才重绘。 */
+    private fun applyFocusTextColor(focused: Boolean = isCardFocused()) {
+        // focused 由卡片根 View 的 onFocusChanged 直接通知（O(1)）；onDraw 无参兜底
+        // 走 isCardFocused()，同样 O(1)，覆盖复用/时序导致的漏通知
+        val nextTitle = if (focused) focusedTextColor else titleColor
+        val nextOwner = if (focused) focusedTextColor else ownerTextColor
+        // UP行标签（推荐理由/已关注）仅聚焦底亮实色时切换：亮/粉底上橙字不可读（白主题实测、
+        // 经典主题壁纸聚焦同款实色粉底同病，2026-12-04 用户反馈）→ 白字+暗胶囊底；
+        // 深色主题聚焦底（半透明紫）上橙字本就可读（用户实测），保持原色不变（issue#161 追加）
+        val badgeNeedsFocusSwap = focused && (lightTheme || highlightSolidLight)
+        val nextBadgeText = if (badgeNeedsFocusSwap) focusedTextColor else badgeAccentColor
+        val nextBadgeFill = if (badgeNeedsFocusSwap) badgeFillColorFocused else badgeFillColorNormal
+        // UP图标跟随UP主行文字色：白/粉等浅色主题聚焦时粉底上原深色图标不协调 → 聚焦恒白、
+        // 未聚焦回主题色（用户反馈 2026-12-04）；get 按 tintColor 缓存，切换仅查缓存无位图重建
+        val nextAssetsTint = nextOwner
+        val assetsTintChanged = assetsTint != nextAssetsTint
+        if (titlePaint.color != nextTitle || ownerPaint.color != nextOwner ||
+            badgeTextPaint.color != nextBadgeText || badgeFillPaint.color != nextBadgeFill ||
+            assetsTintChanged
+        ) {
+            titlePaint.color = nextTitle
+            ownerPaint.color = nextOwner
+            badgeTextPaint.color = nextBadgeText
+            badgeFillPaint.color = nextBadgeFill
+            if (assetsTintChanged) {
+                assetsTint = nextAssetsTint
+                assets = TextLayerAssets.get(context, metrics, nextAssetsTint)
+            }
+            invalidate()
+        }
     }
 
     private fun drawTitle(canvas: Canvas) {
         if (titleText.isBlank()) return
         val lineHeight = titleLineHeight()
         val fontMetrics = titlePaint.fontMetrics
-        if (titleScrollRunning) {
-            // 滚动态：裁剪到标题可视区（owner 行不参与），完整分行随偏移上移
-            canvas.save()
-            canvas.clipRect(0f, 0f, width.toFloat(), (lineHeight * titleLines).toFloat())
-            canvas.translate(0f, -titleScrollOffset)
-        }
-        var baseline = -fontMetrics.ascent
         val lines = if (titleScrollRunning) fullTitleLines(width) else titleLines(width)
         var iconSpace = 0f
         if (playing) {
             val iconSize = lineHeight.coerceAtMost(metrics.titleIconFallbackSize)
             val iconTop = ((lineHeight - iconSize) / 2f).coerceAtLeast(0f)
-            val d = playingDrawable
-            if (d != null) {
-                d.setBounds(0, iconTop.toInt(), iconSize, (iconTop + iconSize).toInt())
-                d.draw(canvas)
-            } else {
-                // GIF 解码失败时退化到静态首帧 Bitmap
-                canvas.drawBitmap(assets.playingIcon(), null, RectF(0f, iconTop, iconSize.toFloat(), iconTop + iconSize), null)
-            }
+            val d = ensurePlayingDrawable()
+            d.setBounds(0, iconTop.toInt(), iconSize, (iconTop + iconSize).toInt())
+            d.draw(canvas)
             iconSpace = (iconSize + metrics.playingIconMarginEnd).toFloat()
         }
+        if (titleScrollRunning) {
+            // 滚动态：裁剪到标题可视区（owner 行不参与），完整分行随偏移上移；
+            // 全文底下隔一段空白再画一遍开头（首尾分界，2026-12-11 用户定案）：末行滚出、
+            // 空白经过、首行滚入，offset 走完全文+空白即与起点画面重合，回零无跳变。
+            // 空白高 = 标题视口高（titleLines 行），与 tickTitleScroll 的 loopGapPx 同口径。
+            // 播放图标仍只画一遍随滚动走，同原版。
+            canvas.save()
+            canvas.clipRect(0f, 0f, width.toFloat(), (lineHeight * titleLines).toFloat())
+            canvas.translate(0f, -titleScrollOffset)
+            drawTitleLines(canvas, lines, -fontMetrics.ascent, iconSpace, lineHeight)
+            canvas.translate(0f, (lines.size * lineHeight + lineHeight * titleLines).toFloat())
+            drawTitleLines(canvas, lines, -fontMetrics.ascent, iconSpace, lineHeight)
+            canvas.restore()
+        } else {
+            drawTitleLines(canvas, lines, -fontMetrics.ascent, iconSpace, lineHeight)
+        }
+    }
+
+    private fun drawTitleLines(
+        canvas: Canvas,
+        lines: List<String>,
+        baselineStart: Float,
+        firstLineIconSpace: Float,
+        lineHeight: Int
+    ) {
+        var baseline = baselineStart
         lines.forEachIndexed { index, line ->
-            val x = if (index == 0) iconSpace else 0f
+            val x = if (index == 0) firstLineIconSpace else 0f
             canvas.drawText(line, x, baseline, titlePaint)
             baseline += lineHeight
-        }
-        if (titleScrollRunning) {
-            canvas.restore()
         }
     }
 
@@ -802,7 +1092,7 @@ class VideoCardTextLayerView @JvmOverloads constructor(
     private fun drawFollowedBadge(canvas: Canvas, left: Float, centerY: Float): Float {
         val iconSize = badgeTextPaint.textSize
         val iconTop = centerY - iconSize / 2f
-        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = badgeAccentColor }
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = badgeFillPaint.color }
         canvas.drawCircle(left + iconSize / 2f, centerY, iconSize / 2f, circlePaint)
         // 白色对勾（含笔画宽度的外接框与圆同心：x±0.64s / y±0.50s，到圆周留白均匀）
         val check = Path().apply {
@@ -925,24 +1215,20 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         return result
     }
 
-    /** 焦点是否落在本卡片（文字层的父链上任意一环持有焦点）。 */
-    private fun isFocusOnThisCard(focused: View?): Boolean {
-        val cardRoot = parent as? View ?: return false
-        var v: View? = focused
-        while (v != null) {
-            if (v === cardRoot) return true
-            v = v.parent as? View
-        }
-        return false
+    /** 焦点是否落在本卡片（ViewGroup.hasFocus 走 mFocusedChild 缓存，O(1)）。 */
+    private fun isCardFocused(): Boolean = (parent as? View)?.hasFocus() == true
+
+    /** 卡片根 View 焦点变化时直接通知（替代原全局焦点监听广播），同步滚动与取色。 */
+    internal fun onCardFocusChanged(focused: Boolean) {
+        setTitleScrollEnabled(focused)
+        applyFocusTextColor(focused)
     }
 
-    private fun isFocusedCardView(): View? =
-        if (isAttachedToWindow) rootView.findFocus() else null
-
     /**
-     * 焦点态长标题垂直滚动：先静止读首屏 [TITLE_SCROLL_START_HOLD_MS]，
-     * 线性滚到末尾，停留 [TITLE_SCROLL_END_HOLD_MS] 后回顶循环；失焦/换标题/
-     * 离屏即停并复位偏移。仅焦点卡片一张在滚，帧驱动重绘本 View 自身。
+     * 焦点态长标题垂直滚动：停 [TITLE_SCROLL_START_HOLD_MS] 读开头 → 滚到末尾露出（滚动完毕）
+     * → 停 [TITLE_SCROLL_END_HOLD_MS] → 不停顿继续滚剩余：末尾滚出、经空白间隔（首尾分界）
+     * 后开头滚入回零循环（2026-12-11 用户定案）；失焦/换标题/离屏即停并复位偏移。
+     * 仅焦点卡片一张在滚，帧驱动重绘本 View 自身。
      */
     private fun setTitleScrollEnabled(enabled: Boolean) {
         if (enabled) {
@@ -967,14 +1253,24 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         }
         val lineHeight = titleLineHeight()
         val fullLines = fullTitleLines(width)
-        val maxScrollPx = (fullLines.size - titleLines).coerceAtLeast(0) * lineHeight
-        if (maxScrollPx <= 0) {
+        if (fullLines.size <= titleLines) {
             setTitleScrollEnabled(false)
             return
         }
-        val scrollDurationMs = (maxScrollPx / TITLE_SCROLL_SPEED_PX_PER_MS).toLong()
+        // 节奏（2026-12-11 用户定案）：停 START_HOLD 读开头 → 滚到末尾露出（滚动完毕）→
+        // 停 END_HOLD 0.5s 读末尾 → 不停顿继续滚剩余部分：末尾滚出、经过一段空白间隔
+        // （=标题视口高，末尾完全滚出后整屏空白一瞬，分清首尾）再滚入开头回零 → 循环。
+        // 空白即首尾分界，周期 = 全文高度 + 空白，副本从全文+空白处起画。
+        val fullHeightPx = fullLines.size * lineHeight
+        val maxScrollPx = fullHeightPx - lineHeight * titleLines
+        val loopGapPx = lineHeight * titleLines
+        val scroll1DurationMs = (maxScrollPx / TITLE_SCROLL_SPEED_PX_PER_MS).toLong()
             .coerceAtLeast(TITLE_SCROLL_MIN_DURATION_MS)
-        val cycleMs = TITLE_SCROLL_START_HOLD_MS + scrollDurationMs + TITLE_SCROLL_END_HOLD_MS
+        val scroll2DurationMs = ((fullHeightPx + loopGapPx - maxScrollPx) / TITLE_SCROLL_SPEED_PX_PER_MS).toLong()
+            .coerceAtLeast(TITLE_SCROLL_MIN_DURATION_MS)
+        val phase1Ms = TITLE_SCROLL_START_HOLD_MS + scroll1DurationMs
+        val phase2Ms = phase1Ms + TITLE_SCROLL_END_HOLD_MS
+        val cycleMs = phase2Ms + scroll2DurationMs
         var elapsed = SystemClock.elapsedRealtime() - titleScrollCycleStartElapsedMs
         while (elapsed >= cycleMs) {
             elapsed -= cycleMs
@@ -982,9 +1278,13 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         }
         titleScrollOffset = when {
             elapsed < TITLE_SCROLL_START_HOLD_MS -> 0f
-            elapsed < TITLE_SCROLL_START_HOLD_MS + scrollDurationMs ->
-                (elapsed - TITLE_SCROLL_START_HOLD_MS).toFloat() / scrollDurationMs.toFloat() * maxScrollPx
-            else -> maxScrollPx.toFloat()
+            elapsed < phase1Ms ->
+                (elapsed - TITLE_SCROLL_START_HOLD_MS).toFloat() / scroll1DurationMs.toFloat() * maxScrollPx
+            elapsed < phase2Ms -> maxScrollPx.toFloat()
+            else -> {
+                val progress = (elapsed - phase2Ms).toFloat() / scroll2DurationMs.toFloat()
+                maxScrollPx + progress * (fullHeightPx + loopGapPx - maxScrollPx)
+            }
         }
         postInvalidateOnAnimation()
         postOnAnimation(titleScrollRunnable)
@@ -1026,18 +1326,6 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         val ownerIcon: Bitmap,
         private val historyIcons: MutableMap<Int, Bitmap> = mutableMapOf()
     ) {
-        private var playingIconCache: Bitmap? = null
-
-        fun playingIcon(): Bitmap {
-            playingIconCache?.let { return it }
-            return loadBitmap(
-                context = context,
-                resId = R.drawable.playing,
-                width = metrics.titleIconFallbackSize,
-                height = metrics.titleIconFallbackSize
-            ).also { playingIconCache = it }
-        }
-
         fun historyDevice(resId: Int): Bitmap? {
             if (resId == 0) return null
             historyIcons[resId]?.let { return it }
@@ -1088,12 +1376,6 @@ class VideoCardTextLayerView @JvmOverloads constructor(
                 return drawable.toBitmap(width, height)
             }
 
-            private fun loadBitmap(context: Context, resId: Int, width: Int, height: Int): Bitmap {
-                val drawable = ContextCompat.getDrawable(context, resId)
-                    ?: return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                return drawable.toBitmap(width, height)
-            }
-
             private fun Drawable.toBitmap(width: Int, height: Int): Bitmap {
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bitmap)
@@ -1110,9 +1392,10 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         /** 与 VideoAdapter.badgeTextFor 的已关注文案保持一致（分段绘制的形态判定键）。 */
         const val FOLLOWED_LABEL = "已关注"
 
-        /** 焦点标题滚动：起点/终点静止时长与速度（px/ms，约 0.4~0.5s 滚一行） */
+        /** 焦点标题滚动：开头/末尾静止时长与速度（px/ms，约 0.4~0.5s 滚一行）；
+         *  节奏=停800→滚到末尾露出→停500→续滚经空白间隔滚入开头回零（2026-12-11 用户定案） */
         private const val TITLE_SCROLL_START_HOLD_MS = 800L
-        private const val TITLE_SCROLL_END_HOLD_MS = 1600L
+        private const val TITLE_SCROLL_END_HOLD_MS = 500L
         private const val TITLE_SCROLL_SPEED_PX_PER_MS = 1f / 14f
         private const val TITLE_SCROLL_MIN_DURATION_MS = 400L
     }
@@ -1130,6 +1413,12 @@ private class FlatVideoLightCardLayout @JvmOverloads constructor(
     lateinit var progressBar: View
     lateinit var coverMetaOverlay: VideoCoverMetaOverlayView
     lateinit var textLayer: VideoCardTextLayerView
+    internal var focusTextLayer: VideoCardTextLayerView? = null
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        focusTextLayer?.onCardFocusChanged(gainFocus)
+    }
 
     private var coverLeft = 0
     private var coverTop = 0
@@ -1272,6 +1561,8 @@ internal class LightCardMetrics private constructor(context: Context) {
     val badgeEnd = dimen(context, R.dimen.px10)
     val badgeGap = dimen(context, R.dimen.px10)
     val badgeRadius = dimen(context, R.dimen.px5)
+    /** flush 贴角标签的对角圆角，与封面圆角同档（px15）。 */
+    val badgeFlushRadius = dimen(context, R.dimen.px15)
     val px3 = dimen(context, R.dimen.px3)
     val px4 = dimen(context, R.dimen.px4)
     val px8 = dimen(context, R.dimen.px8)

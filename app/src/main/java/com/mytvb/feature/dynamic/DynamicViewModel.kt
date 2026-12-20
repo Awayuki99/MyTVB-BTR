@@ -3,8 +3,10 @@ package com.mytvb.feature.dynamic
 import android.util.LruCache
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mytvb.core.common.settings.AppSettingsDataStore
 import com.mytvb.model.user.FollowingModel
 import com.mytvb.model.video.VideoModel
+import com.mytvb.model.video.toVideoModel
 import com.mytvb.repository.UserRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,7 +17,8 @@ import android.os.SystemClock
 import com.mytvb.core.common.log.AppLog
 
 class DynamicViewModel(
-    private val userRepository: UserRepository
+    private val userRepository: UserRepository,
+    private val appSettings: AppSettingsDataStore
 ) : ViewModel() {
     private var lastLoadedAt = 0L
 
@@ -38,6 +41,14 @@ class DynamicViewModel(
         private const val TAG = "DynamicVM"
         private const val ALL_DYNAMIC_ID = "0"
         private const val FOLLOWING_PAGE_SIZE = 50
+        // 动态页 UP 主排序设置（issue#142），与 SettingsFragment.KEY_DYNAMIC_UP_SORT 同键
+        private const val KEY_DYNAMIC_UP_SORT = "dynamic_up_sort"
+        private const val UP_SORT_MOST_VISITED = "最常访问"
+        // x/relation/followings 的 order_type=attention 即「最常访问」，留空/缺省为关注顺序
+        private const val ORDER_TYPE_ATTENTION = "attention"
+
+        // 动态流起始页全被非视频动态（图文/转发/番剧）占满时最多自动续翻的空页数（issue#151）
+        private const val MAX_EMPTY_PAGE_SKIPS = 2
     }
 
     private val _followingList = MutableStateFlow<List<FollowingModel>>(emptyList())
@@ -65,7 +76,9 @@ class DynamicViewModel(
     val loadedPage: StateFlow<Int> = _loadedPage.asStateFlow()
 
     private var currentUpId: String = ""
-    private var currentAllDynamicOffset: Long? = null
+    // 网页版 v1 动态流翻页游标（数字字符串；空串表示到头，不可用 Long）
+    private var currentAllDynamicOffset: String? = null
+    private var currentUpDynamicOffset: String? = null
     private var currentPage = 0
     private var currentUserMid: Long = 0L
     private var hasFollowingUsers = false
@@ -79,7 +92,9 @@ class DynamicViewModel(
     private data class CachedUpVideos(
         val videos: List<VideoModel>,
         val page: Int,
-        val hasMore: Boolean
+        val hasMore: Boolean,
+        /** 翻页游标：缓存命中恢复后加载下一页必须续用 */
+        val offset: String? = null
     )
 
     private val videoCache = LruCache<String, CachedUpVideos>(15)
@@ -88,9 +103,36 @@ class DynamicViewModel(
     private var followingLoadJob: Job? = null
     private var lastPageSize = 20
     private var loadGeneration = 0
+    // 当前关注列表实际使用的排序参数（null=关注顺序）；设置变更后据此判断是否要整体重拉
+    private var appliedOrderType: String? = null
+
+    private fun desiredOrderType(): String? =
+        if (appSettings.getCachedString(KEY_DYNAMIC_UP_SORT) == UP_SORT_MOST_VISITED) {
+            ORDER_TYPE_ATTENTION
+        } else {
+            null
+        }
+
+    /** 设置页改了排序后由宿主在 onResume 调用，返回 true 表示需要重载关注列表（issue#142）。 */
+    fun hasUpSortChanged(): Boolean = desiredOrderType() != appliedOrderType
+
+    /**
+     * 取关后从已加载的关注 UP 列表本地移除该人：接口有短缓存，立刻重拉可能仍返回旧数据，
+     * 本地移除是确定性操作（保留用户自定义排序，不整表重拉）。
+     */
+    fun removeFollowingByMid(mid: Long) {
+        if (mid <= 0L) return
+        _followingList.value = _followingList.value.filterNot { it.mid == mid }
+    }
 
     fun loadFollowingList() {
-        if (followingLoadJob?.isActive == true) return
+        val orderType = desiredOrderType()
+        if (followingLoadJob?.isActive == true) {
+            // 排序未变则沿用现有任务；排序刚被改掉则作废旧任务按新顺序重拉
+            if (orderType == appliedOrderType) return
+            followingLoadJob?.cancel()
+        }
+        appliedOrderType = orderType
         if (!userRepository.isLoggedIn()) {
             _loading.value = false
             _error.value = null
@@ -100,6 +142,7 @@ class DynamicViewModel(
             currentVideoItems = emptyList()
             currentUpId = ""
             currentAllDynamicOffset = null
+            currentUpDynamicOffset = null
             currentPage = 0
             currentUserMid = 0L
             hasFollowingUsers = false
@@ -138,7 +181,7 @@ class DynamicViewModel(
                 .onSuccess { mid ->
                     currentUserMid = mid
                     AppLog.i(TAG, "DYN D1 resolveMid end elapsed=${SystemClock.elapsedRealtime() - midStartMs}ms mid=$mid")
-                    launch { loadFollowingPage(mid, 1, defaultItems) }
+                    launch { loadFollowingPage(mid, 1, defaultItems, orderType) }
                     launch { selectUp(ALL_DYNAMIC_ID, lastPageSize) }
                 }
                 .onFailure { exception ->
@@ -157,11 +200,12 @@ class DynamicViewModel(
     private suspend fun loadFollowingPage(
         mid: Long,
         page: Int,
-        defaultItems: List<FollowingModel>
+        defaultItems: List<FollowingModel>,
+        orderType: String?
     ) {
         val startMs = SystemClock.elapsedRealtime()
-        AppLog.i(TAG, "DYN D2 getFollowing start mid=$mid page=$page")
-        userRepository.getFollowing(mid, page, FOLLOWING_PAGE_SIZE)
+        AppLog.i(TAG, "DYN D2 getFollowing start mid=$mid page=$page order=${orderType ?: "default"}")
+        userRepository.getFollowing(mid, page, FOLLOWING_PAGE_SIZE, orderType)
             .onSuccess { followingResponse ->
                 AppLog.i(TAG, "DYN D3 getFollowing end elapsed=${SystemClock.elapsedRealtime() - startMs}ms success=${followingResponse.isSuccess}")
                 _loading.value = false
@@ -212,7 +256,7 @@ class DynamicViewModel(
         followingLoading = true
 
         viewModelScope.launch {
-            userRepository.getFollowing(currentUserMid, nextPage, FOLLOWING_PAGE_SIZE)
+            userRepository.getFollowing(currentUserMid, nextPage, FOLLOWING_PAGE_SIZE, appliedOrderType)
                 .onSuccess { response ->
                     if (response.isSuccess) {
                         val wrapper = response.data
@@ -252,6 +296,7 @@ class DynamicViewModel(
         currentUpId = upId
         currentPage = 0
         currentAllDynamicOffset = null
+        currentUpDynamicOffset = null
         _loadedPage.value = 0
         _hasMoreVideos.value = true
         _screenState.value = ScreenState.Content
@@ -263,6 +308,11 @@ class DynamicViewModel(
                 loadJob = null
                 currentVideoItems = cached.videos
                 currentPage = cached.page
+                if (upId == ALL_DYNAMIC_ID) {
+                    currentAllDynamicOffset = cached.offset
+                } else {
+                    currentUpDynamicOffset = cached.offset
+                }
                 _hasMoreVideos.value = cached.hasMore
                 _loadedPage.value = cached.page
                 _status.value = resolveStatus(upId, cached.videos)
@@ -300,99 +350,104 @@ class DynamicViewModel(
             val isAllDynamic = currentUpId == ALL_DYNAMIC_ID
 
             try {
-                if (isAllDynamic) {
-                    userRepository.getAllDynamic(
-                        page = nextPage,
-                        offset = if (nextPage > 1) currentAllDynamicOffset else null
-                    ).onSuccess { response ->
-                        val items = response.data?.items.orEmpty()
-                        AppLog.i(TAG, "DYN D5 getAllDynamic end elapsed=${SystemClock.elapsedRealtime() - startMs}ms items=${items.size} hasMore=${response.data?.hasMore}")
-
-                        if (response.isSuccess) {
-                            currentVideoItems = if (nextPage == 1) {
-                                items
-                            } else {
-                                currentVideoItems + items
-                            }
-                            lastLoadedAt = System.currentTimeMillis()
-                            _hasMoreVideos.value = response.data?.hasMore == true
-                            currentAllDynamicOffset = response.data?.offset
-                            currentPage = nextPage
-                            _loadedPage.value = nextPage
-                            _videos.value = items
-                            _status.value = resolveStatus(currentUpId, currentVideoItems)
-                            _screenState.value = ScreenState.Content
-                            if (nextPage == 1) {
-                                videoCache.put(currentUpId, CachedUpVideos(items, 1, response.data?.hasMore == true))
-                                schedulePreload()
-                            }
-                        } else {
-                            if (nextPage == 1) {
-                                currentVideoItems = emptyList()
-                                _videos.value = emptyList()
-                            }
-                            _hasMoreVideos.value = false
-                            _error.value = response.errorMessage
-                            _status.value = resolveStatus(currentUpId, currentVideoItems)
-                        }
-                    }.onFailure { exception ->
-                        if (nextPage == 1) {
-                            currentVideoItems = emptyList()
-                            _videos.value = emptyList()
-                        }
-                        _hasMoreVideos.value = false
-                        _error.value = exception.message
-                        _status.value = resolveStatus(currentUpId, currentVideoItems)
-                    }
-                    return@launch
-                }
-
-                userRepository.getUserDynamic(currentUpId.toLongOrNull() ?: 0L, nextPage, pageSize)
-                    .onSuccess { response ->
-                        val items = response.data?.archives.orEmpty()
-                        AppLog.i(TAG, "DYN D5 getUserDynamic end elapsed=${SystemClock.elapsedRealtime() - startMs}ms items=${items.size} hasMore=${response.data?.hasMore}")
-
-                        if (response.isSuccess) {
-                            currentVideoItems = if (nextPage == 1) {
-                                items
-                            } else {
-                                currentVideoItems + items
-                            }
-                            lastLoadedAt = System.currentTimeMillis()
-                            _hasMoreVideos.value = response.data?.hasMore == true
-                            currentPage = nextPage
-                            _loadedPage.value = nextPage
-                            _videos.value = items
-                            _status.value = resolveStatus(currentUpId, currentVideoItems)
-                            _screenState.value = ScreenState.Content
-                            if (nextPage == 1) {
-                                videoCache.put(currentUpId, CachedUpVideos(items, 1, response.data?.hasMore == true))
-                                schedulePreload()
-                            }
-                        } else {
-                            if (nextPage == 1) {
-                                currentVideoItems = emptyList()
-                                _videos.value = emptyList()
-                            }
-                            _hasMoreVideos.value = false
-                            _error.value = response.errorMessage
-                            _status.value = resolveStatus(currentUpId, currentVideoItems)
-                        }
-                    }
-                    .onFailure { exception ->
-                        if (nextPage == 1) {
-                            currentVideoItems = emptyList()
-                            _videos.value = emptyList()
-                        }
-                        _hasMoreVideos.value = false
-                        _error.value = exception.message
-                        _status.value = resolveStatus(currentUpId, currentVideoItems)
-                    }
+                loadDynamicFeedPages(isAllDynamic, nextPage, startMs)
             } finally {
                 if (gen == loadGeneration) {
                     _loading.value = false
                 }
             }
+        }
+    }
+
+    /**
+     * 网页版 v1 动态流加载（全部动态 v1/feed/all + 单 UP 动态 v1/feed/space，issue#151/#172）：
+     * 两者响应结构同构，均携带 listOnlyfans 特性以返回充电专属视频，并由映射层直接解析
+     * 充电专属 / 合作视频 / 动态视频原生标识。若整页均为图文/转发等非视频动态且还有游标，
+     * 最多自动续翻 [MAX_EMPTY_PAGE_SKIPS] 页；游标缺失时禁止继续防重复刷首屏。
+     */
+    private suspend fun loadDynamicFeedPages(
+        isAllDynamic: Boolean,
+        nextPage: Int,
+        startMs: Long
+    ) {
+        var page = nextPage
+        var offset: String? = if (nextPage > 1) {
+            if (isAllDynamic) currentAllDynamicOffset else currentUpDynamicOffset
+        } else {
+            null
+        }
+        var emptyPagesSkipped = 0
+        val logName = if (isAllDynamic) "getAllDynamic" else "getUpDynamicFeed"
+        while (true) {
+            val result = if (isAllDynamic) {
+                userRepository.getAllDynamic(page = page, offset = offset)
+            } else {
+                userRepository.getUpDynamicFeed(
+                    hostMid = currentUpId.toLongOrNull() ?: 0L,
+                    offset = offset
+                )
+            }
+            if (result.isFailure) {
+                if (nextPage == 1) {
+                    currentVideoItems = emptyList()
+                    _videos.value = emptyList()
+                }
+                _hasMoreVideos.value = false
+                _error.value = result.exceptionOrNull()?.message
+                _status.value = resolveStatus(currentUpId, currentVideoItems)
+                return
+            }
+            val response = result.getOrNull() ?: return
+            if (!response.isSuccess) {
+                if (nextPage == 1) {
+                    currentVideoItems = emptyList()
+                    _videos.value = emptyList()
+                }
+                _hasMoreVideos.value = false
+                _error.value = response.errorMessage
+                _status.value = resolveStatus(currentUpId, currentVideoItems)
+                return
+            }
+            val data = response.data
+            val rawItems = data?.items.orEmpty()
+            // 只渲染视频类动态（含普通投稿/充电专属/合作/动态视频），图文/转发/文字过滤掉
+            val items = rawItems.mapNotNull { it.toVideoModel() }
+            val nextOffset = data?.offset.orEmpty()
+            AppLog.i(
+                TAG,
+                "DYN D5 $logName end elapsed=${SystemClock.elapsedRealtime() - startMs}ms page=$page raw=${rawItems.size} items=${items.size} charging=${items.count { it.isChargingExclusive }} dynamic=${items.count { it.dynamicBadgeText.isNotBlank() }} hasMore=${data?.hasMore} offset=$nextOffset"
+            )
+            // 游标缺失即视为到头，不带 offset 重发会重复下发第一页
+            val hasMore = data?.hasMore == true && nextOffset.isNotBlank()
+            if (items.isEmpty() && hasMore && emptyPagesSkipped < MAX_EMPTY_PAGE_SKIPS) {
+                emptyPagesSkipped++
+                offset = nextOffset
+                page++
+                continue
+            }
+            currentVideoItems = if (nextPage == 1) items else currentVideoItems + items
+            lastLoadedAt = System.currentTimeMillis()
+            _hasMoreVideos.value = hasMore
+            if (hasMore) {
+                if (isAllDynamic) {
+                    currentAllDynamicOffset = nextOffset
+                } else {
+                    currentUpDynamicOffset = nextOffset
+                }
+            }
+            currentPage = page
+            _loadedPage.value = page
+            _videos.value = items
+            _status.value = resolveStatus(currentUpId, currentVideoItems)
+            _screenState.value = ScreenState.Content
+            if (nextPage == 1) {
+                videoCache.put(
+                    currentUpId,
+                    CachedUpVideos(items, page, hasMore, nextOffset.takeIf { hasMore })
+                )
+                schedulePreload()
+            }
+            return
         }
     }
 
@@ -411,12 +466,18 @@ class DynamicViewModel(
             for (up in candidates) {
                 val upId = up.mid.toString()
                 if (upId == ALL_DYNAMIC_ID || videoCache.get(upId) != null) continue
-                userRepository.getUserDynamic(up.mid, 1, lastPageSize)
+                userRepository.getUpDynamicFeed(up.mid)
                     .onSuccess { response ->
                         if (response.isSuccess) {
-                            val items = response.data?.archives.orEmpty()
+                            val data = response.data
+                            val items = data?.items.orEmpty().mapNotNull { it.toVideoModel() }
                             if (items.isNotEmpty()) {
-                                videoCache.put(upId, CachedUpVideos(items, 1, response.data?.hasMore == true))
+                                val nextOffset = data?.offset.orEmpty()
+                                val hasMore = data?.hasMore == true && nextOffset.isNotBlank()
+                                videoCache.put(
+                                    upId,
+                                    CachedUpVideos(items, 1, hasMore, nextOffset.takeIf { hasMore })
+                                )
                             }
                         }
                     }

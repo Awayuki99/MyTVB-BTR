@@ -24,6 +24,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.TimeBar
 import com.mytvb.R
 import com.mytvb.core.common.log.AppLog
+import com.mytvb.feature.player.controlbar.ControlBarButton
+import com.mytvb.feature.player.controlbar.PlayerWakeFocusStore
 
 import com.mytvb.feature.player.sponsor.SponsorSegment
 import com.mytvb.feature.player.viewpoint.NormalizedViewPointSegment
@@ -248,6 +250,12 @@ class MyPlayerControlView @JvmOverloads constructor(
             timeBar = timeBar,
             bottomBar = bottomBar
         )
+        // 控制条唤醒焦点落点（issue#150）：设置存按钮显示名，这里做名字→视图映射
+        // （含 coordinator 未持有的 SC 开关按钮）；目标不可见由 coordinator 回落播放/暂停
+        focusCoordinator.wakeFocusViewProvider = {
+            PlayerWakeFocusStore.currentTarget { context.getString(it.labelRes) }
+                ?.let(::viewForWakeFocusTarget)
+        }
         focusCoordinator.setupFocusTracking(
             handler,
             ::isVisible,
@@ -463,6 +471,17 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     fun enterSeekProgressOnly() {
         controlViewLayoutManager.enterSeekProgressOnly()
+        // 控制栏隐藏期间 progressRunnable 已停（NONE_VISIBLE 会 stopProgressUpdates），
+        // timeBar 位置冻结在收起瞬间：直接显形会先画一帧旧值——本会话一次都没显示过是
+        // 片头(0)，上次快进过则是上次落点，表现为「进度条的头第一帧不在真实进度」。
+        // 显形后立刻按实时进度对齐；renderPosition 有 lastRenderedPositionMs 去重，
+        // 位置本就正确时是 no-op，不会与随后的 seek tick 打架。
+        val frozenMs = if (::timeBar.isInitialized) timeBar.currentPositionMs() else -1L
+        updateProgress()
+        AppLog.d(
+            "SeekHead",
+            "align frozen=${frozenMs}ms aligned=${timeBar.currentPositionMs()}ms real=${player?.currentPosition}ms"
+        )
     }
 
     fun exitSeekProgressOnly() {
@@ -636,11 +655,12 @@ class MyPlayerControlView @JvmOverloads constructor(
         setButtonVisibility(buttonPlaySpeed, show)
     }
 
-    fun showHideNextPrevious(show: Boolean) {
-        setButtonVisibility(buttonPrevious, show)
-        setButtonVisibility(buttonNext, show)
-        updateButtonEnabled(buttonPrevious, previousButtonEnabled)
-        updateButtonEnabled(buttonNext, nextButtonEnabled)
+    /** 上/下集按钮独立显隐：没有上一集/下一集时直接隐藏对应按钮，不灰置占位（issue#128）。 */
+    fun showHideNextPrevious(previousShow: Boolean, nextShow: Boolean) {
+        setButtonVisibility(buttonPrevious, previousShow)
+        setButtonVisibility(buttonNext, nextShow)
+        updateButtonEnabled(buttonPrevious, previousShow && previousButtonEnabled)
+        updateButtonEnabled(buttonNext, nextShow && nextButtonEnabled)
     }
 
     fun setEpisodeNavigationEnabled(previousEnabled: Boolean, nextEnabled: Boolean) {
@@ -905,6 +925,30 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     fun requestPlayPauseFocus() {
         focusCoordinator.requestPlayPauseFocus()
+    }
+
+    /** 唤醒落点按钮（issue#150）→ 控制栏视图；覆盖 [ControlBarButton] 全部枚举项。 */
+    private fun viewForWakeFocusTarget(button: ControlBarButton): View? = when (button) {
+        ControlBarButton.PREVIOUS -> buttonPrevious
+        ControlBarButton.PLAY -> buttonPlay
+        ControlBarButton.NEXT -> buttonNext
+        ControlBarButton.MORE -> buttonMore
+        ControlBarButton.COMMENT -> buttonComment
+        ControlBarButton.DANMAKU -> buttonDmSwitch
+        ControlBarButton.SUBTITLE -> buttonSubtitle
+        ControlBarButton.SPEED -> buttonPlaySpeed
+        ControlBarButton.EPISODE -> buttonChooseEpisode
+        ControlBarButton.UP_INFO -> buttonUpInfo
+        ControlBarButton.RELATED -> buttonRelated
+        ControlBarButton.REPEAT -> buttonRepeat
+        ControlBarButton.SETTINGS -> buttonSettings
+        ControlBarButton.REFRESH -> buttonRefresh
+        ControlBarButton.REWIND -> buttonRewind
+        ControlBarButton.FORWARD -> buttonFastForward
+        ControlBarButton.SC_SWITCH -> buttonScSwitch
+        ControlBarButton.MIRROR -> buttonMirror
+        ControlBarButton.LIVE_SETTINGS -> buttonLiveSettings
+        ControlBarButton.CLOSE -> buttonClose
     }
 
     fun requestSettingButtonFocus() {

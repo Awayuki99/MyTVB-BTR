@@ -23,8 +23,23 @@ private fun settingLabelRes(stored: String): Int = when (stored) {
     "中" -> R.string.setting_value_medium
     "高" -> R.string.setting_value_high
     "自动" -> R.string.setting_value_auto
+    // 更新包保存位置（issue#129）
+    "内部存储" -> R.string.setting_value_internal_storage
+    "U盘" -> R.string.setting_value_usb_storage
+    // 红果默认画质（数字档位 1080P 等语言无关串原样返回）
+    "默认" -> R.string.setting_value_default
+    // 动态页 UP 主排序（issue#142）
+    "最常访问" -> R.string.setting_value_most_visited
+    // 红果推荐受众 / 搜索源（"App" 语言无关串原样返回）
+    "不限" -> R.string.setting_value_no_limit
+    "男频" -> R.string.setting_value_male
+    "女频" -> R.string.setting_value_female
+    "官网" -> R.string.setting_value_official_site
     "不限制" -> R.string.setting_value_unlimited
     "全屏" -> R.string.setting_value_full_screen
+    // 屏幕方向
+    "横屏" -> R.string.setting_value_landscape
+    "竖屏" -> R.string.setting_value_portrait
     // 主题（存储值兼作 toLegacyTheme 的映射键）
     "黑色" -> R.string.setting_value_black
     "白色" -> R.string.setting_value_white
@@ -33,12 +48,17 @@ private fun settingLabelRes(stored: String): Int = when (stored) {
     "蓝色" -> R.string.setting_value_blue
     "紫色" -> R.string.setting_value_purple
     "红色" -> R.string.setting_value_red
-    // 默认启动页面
+    // 默认启动页面（与首页页签可选项一致）
     "推荐" -> R.string.recommend
     "热门" -> R.string.hot
+    "历史" -> R.string.history
+    "稍后观看" -> R.string.later_watch
     "番剧" -> R.string.animation
     "影视" -> R.string.film_and_television
+    "收藏" -> R.string.collection
+    // 主 tab 特例选项（默认首页可选，已不是首页页签）：动态/广播等
     "动态" -> R.string.dynamic
+    "广播" -> R.string.setting_group_radio
     // 数据来源（首页推荐/热门）
     "APP端" -> R.string.setting_value_source_app
     "网页端" -> R.string.setting_value_source_web
@@ -67,6 +87,10 @@ private fun settingLabelRes(stored: String): Int = when (stored) {
     "关闭字幕" -> R.string.setting_subtitle_off
     "开启字幕" -> R.string.setting_subtitle_on
     "自动字幕" -> R.string.setting_subtitle_auto
+    // 恢复播放进度三态（"开启"/"关闭"当前仅此设置项使用）
+    "开启" -> R.string.setting_value_resume_on
+    "开启但不提示" -> R.string.setting_value_resume_on_silent
+    "关闭" -> R.string.setting_value_resume_off
     // 音轨/画质中的中文名（192kbps、8K 等语言无关串原样返回）
     "杜比全景声" -> R.string.setting_audio_dolby_atmos
     "Hi-Res无损" -> R.string.setting_audio_hi_res

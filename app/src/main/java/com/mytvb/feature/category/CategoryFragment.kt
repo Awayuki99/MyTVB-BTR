@@ -11,7 +11,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.viewpager2.widget.ViewPager2
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.tabs.TabLayoutMediator
-import com.mytvb.R
 import com.mytvb.databinding.FragmentCategoryBinding
 import com.mytvb.model.CategoryModel
 import com.mytvb.core.ui.base.BaseFragment
@@ -24,6 +23,7 @@ import com.mytvb.core.ui.tab.focusNearestTabTo
 import com.mytvb.core.ui.tab.focusSelectedTab
 import com.mytvb.core.ui.base.OnBackPressedHandler
 import com.mytvb.core.ui.tab.disableAdjacentPagePrefetch
+import com.mytvb.core.ui.tab.retainPagesAfterFirstLayout
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
@@ -60,6 +60,10 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
         )
         viewPager.adapter = adapter
         viewPager.disableAdjacentPagePrefetch()
+        // 首帧零预加载，首帧后仅保活左右相邻各 1 页（最多同时存活 3 页：当前 + 左/右相邻），
+        // 避免默认 32 分区全常驻与瞬时建多页风暴；远距离切回旧分区靠 CategoryViewModel
+        // 静态缓存回放 + 滚动位置恢复免重拉（推荐流重拉会导致卡片全换）
+        viewPager.retainPagesAfterFirstLayout(maxOffscreenLimit = 1)
         TabLayoutMediator(tabLayout, viewPager) { tab, position ->
             tab.text = adapter.getPageTitle(position)
         }.attach()
@@ -68,12 +72,11 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
             onNavigateDown = ::focusCurrentPageNearestContent,
             onNavigateLeft = ::focusLeftFunctionArea,
             onTabReselected = {
-                // 重选当前分区 tab = 回顶聚焦第一卡；刷新只留 MENU 键（与首页/我的页一致）
-                val page = adapter.getCurrentFragment(viewPager.currentItem)
-                if (page != null && !page.scrollToTopAndFocus()) {
-                    page.scrollToTop()
-                }
-            }
+                // 重选当前分区 tab = 刷新（对齐首页 v2.0.9 行为/blbl refreshCurrentPageFromTabReselect）；
+                // 切 tab 不刷新（相邻页保活 + 远距离页回放缓存），刷新入口=重选 tab / MENU 键
+                adapter.getCurrentFragment(viewPager.currentItem)?.refresh()
+            },
+            autoSwitchOnFocus = true
         )
         tabSelectedListener = object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) = Unit
@@ -95,36 +98,49 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
 
     private fun initCategories() {
         categories.clear()
-        val resources = requireContext().resources
-
-        categories.add(CategoryModel(0, resources.getString(R.string.allWeb)))
-        categories.add(CategoryModel(1, resources.getString(R.string.cartoon)))
-        categories.add(CategoryModel(3, resources.getString(R.string.music)))
-        categories.add(CategoryModel(129, resources.getString(R.string.dance)))
-        categories.add(CategoryModel(4, resources.getString(R.string.game)))
-        categories.add(CategoryModel(36, resources.getString(R.string.knowledge)))
-        categories.add(CategoryModel(188, resources.getString(R.string.science)))
-        categories.add(CategoryModel(234, resources.getString(R.string.sport)))
-        categories.add(CategoryModel(223, resources.getString(R.string.auto)))
-        categories.add(CategoryModel(160, resources.getString(R.string.lifestyle)))
-        categories.add(CategoryModel(211, resources.getString(R.string.food)))
-        categories.add(CategoryModel(217, resources.getString(R.string.pet)))
-        categories.add(CategoryModel(119, resources.getString(R.string.kichiku)))
-        categories.add(CategoryModel(155, resources.getString(R.string.fashion)))
-        categories.add(CategoryModel(5, resources.getString(R.string.entainment)))
-        categories.add(CategoryModel(181, resources.getString(R.string.film_and_television)))
-        categories.add(CategoryModel(177, resources.getString(R.string.documentary)))
-        categories.add(CategoryModel(23, resources.getString(R.string.movie)))
-        categories.add(CategoryModel(11, resources.getString(R.string.series)))
-
-        adapter.setCategories(categories)
-        
+        categories.addAll(CategoryTabPrefs.allCategories(requireContext()))
+        adapter.setCategories(CategoryTabPrefs.visibleCategories(categories))
         viewPager.currentItem = 0
+    }
+
+    /**
+     * 按「分类页显示的分区」设置重应用 tab 集合（issue#117）：设置页改动后返回本页时刷新。
+     * 幂等——集合没变直接返回；变化时尽量保留仍在显示范围内的当前分区选中位。
+     */
+    private fun refreshVisibleCategories() {
+        if (!this::adapter.isInitialized) return
+        val visible = CategoryTabPrefs.visibleCategories(categories)
+        if (visible.map { it.id } == adapter.currentCategories().map { it.id }) return
+        val currentId = adapter.currentCategories().getOrNull(viewPager.currentItem)?.id
+        adapter.setCategories(visible)
+        viewPager.offscreenPageLimit = if (visible.size > 1) {
+            1
+        } else {
+            ViewPager2.OFFSCREEN_PAGE_LIMIT_DEFAULT
+        }
+        val restoreIndex = visible.indexOfFirst { it.id == currentId }.takeIf { it >= 0 } ?: 0
+        viewPager.currentItem = restoreIndex
+        notifyTabSelected(restoreIndex)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 设置页是 overlay fragment，关闭返回时本页走 onResume；hidden 切换走 onHiddenChanged
+        refreshVisibleCategories()
+    }
+
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (!hidden) {
+            refreshVisibleCategories()
+        }
     }
 
     override fun initData() {
         binding.viewPager.post {
-            adapter.getCurrentFragment(viewPager.currentItem)?.onTabSelected()
+            if (isAdded && view != null) {
+                notifyTabSelected(viewPager.currentItem)
+            }
         }
     }
 
@@ -138,7 +154,7 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
                     when (event) {
                         is MainNavigationViewModel.Event.MainTabSelected ->
                             if (event.index == 1) {
-                                adapter.getCurrentFragment(viewPager.currentItem)?.onTabSelected()
+                                notifyTabSelected(viewPager.currentItem)
                             }
 
                         is MainNavigationViewModel.Event.MainTabReselected ->
@@ -162,12 +178,15 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
         adapter.getCurrentFragment(viewPager.currentItem)?.scrollToTop()
     }
 
-    private fun notifyTabSelected(position: Int, retries: Int = 5) {
+    private fun notifyTabSelected(position: Int, retries: Int = 10) {
+        if (!isAdded || view == null || position != viewPager.currentItem) {
+            return
+        }
         val fragment = adapter.getCurrentFragment(position)
-        if (fragment != null) {
+        if (fragment != null && fragment.isAdded && fragment.view != null) {
             fragment.onTabSelected()
         } else if (retries > 0) {
-            viewPager.post { notifyTabSelected(position, retries - 1) }
+            viewPager.postOnAnimation { notifyTabSelected(position, retries - 1) }
         }
     }
 
@@ -228,9 +247,9 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
         viewPager.setCurrentItem(target, true)
         // 切页后旧页焦点随页面滑出，需把焦点交接到新页；布局未稳时补一次延迟重试
         viewPager.post {
-            if (isAdded && !focusCurrentPageNearestContent()) {
+            if (isAdded && view != null && !focusCurrentPageNearestContent()) {
                 viewPager.postDelayed({
-                    if (isAdded) {
+                    if (isAdded && view != null) {
                         focusCurrentPageNearestContent()
                     }
                 }, 120L)
@@ -266,12 +285,11 @@ class CategoryFragment : BaseFragment<FragmentCategoryBinding>(), MainTabFocusTa
     }
 
     private fun getCurrentListFragment(): CategoryListFragment? {
+        if (!this::adapter.isInitialized) return null
         val currentItem = viewPager.currentItem
-        val itemId = adapter.getItemId(currentItem)
-        val fragmentTag = "f$itemId"
-        childFragmentManager.findFragmentByTag(fragmentTag)?.let { return it as? CategoryListFragment }
+        adapter.getCurrentFragment(currentItem)?.let { return it }
         for (fragment in childFragmentManager.fragments) {
-            if (fragment is CategoryListFragment && fragment.isVisible) {
+            if (fragment is CategoryListFragment && fragment.isResumed && fragment.isVisible) {
                 return fragment
             }
         }

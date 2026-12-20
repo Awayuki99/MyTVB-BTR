@@ -20,6 +20,8 @@ import com.mytvb.ui.fragment.main.MainNavigationViewModel
 import com.mytvb.core.common.content.ContentFilter
 import com.mytvb.core.ui.focus.SpatialFocusNavigator
 import com.mytvb.core.ui.focus.TabContentFocusHelper
+import com.google.android.material.tabs.TabLayout
+import com.mytvb.core.ui.navigation.TabBarView
 import com.mytvb.core.ui.refresh.SwipeRefreshHelper
 import com.mytvb.core.common.ext.toast
 import com.mytvb.core.common.log.AppLog
@@ -46,6 +48,10 @@ class LiveRecommendFragment : BaseFragment<FragmentLiveBaseListBinding>(), LiveT
     private var capturedRoomId: Long? = null
     private var hasLoadedData = false
     private var currentOpenStartMs = 0L
+    // issue#159：菜单键/重选页签刷新的回顶与追焦标记，数据落地（onFirstBatchCommitted）后消费。
+    // 落地前滚动会被 LinearLayoutManager 重布局的焦点 child anchor 拉回，动态页同款时序。
+    private var pendingScrollToTop = false
+    private var pendingFocusFirstItem = false
 
     override fun getViewBinding(
         inflater: LayoutInflater,
@@ -184,6 +190,8 @@ class LiveRecommendFragment : BaseFragment<FragmentLiveBaseListBinding>(), LiveT
         currentOpenStartMs = PagePerfLogger.now()
         PagePerfLogger.markNow("LiveRecommend", "refresh_start", "hasContent=${adapter.itemCount > 0}")
         capturedRoomId = null
+        pendingScrollToTop = true
+        pendingFocusFirstItem = binding.recyclerView.findFocus() != null
         swipeRefreshLayout?.isRefreshing = true
         viewModel.loadData(forceRefresh = true)
     }
@@ -251,6 +259,24 @@ class LiveRecommendFragment : BaseFragment<FragmentLiveBaseListBinding>(), LiveT
                     "sections=${adapter.itemCount}"
                 )
                 currentOpenStartMs = 0L
+                if (pendingScrollToTop) {
+                    pendingScrollToTop = false
+                    binding.recyclerView.scrollToPosition(0)
+                    if (pendingFocusFirstItem) {
+                        pendingFocusFirstItem = false
+                        // 双段 post：等 scrollToPosition(0) 的回顶 layout 落定再追焦，
+                        // 否则 firstVisible 语义会聚到回顶前的旧行（分区宫格实测踩中）
+                        binding.recyclerView.post {
+                            if (!isAdded || view == null || adapter.itemCount <= 0) return@post
+                            binding.recyclerView.scrollToPosition(0)
+                            binding.recyclerView.post {
+                                if (isAdded && view != null && adapter.itemCount > 0) {
+                                    focusPrimaryContent()
+                                }
+                            }
+                        }
+                    }
+                }
             }
         )
     }
@@ -314,6 +340,7 @@ class LiveRecommendFragment : BaseFragment<FragmentLiveBaseListBinding>(), LiveT
     }
 
     private fun restoreFocus() {
+        if (isFocusInsideNavigationBar()) return
         val roomId = capturedRoomId ?: return
         capturedRoomId = null
         if (!isAdded || view == null) return
@@ -323,11 +350,23 @@ class LiveRecommendFragment : BaseFragment<FragmentLiveBaseListBinding>(), LiveT
             val roomIndex = section.rooms.indexOfFirst { it.roomId == roomId }
             if (roomIndex >= 0) {
                 binding.recyclerView.post {
+                    if (isFocusInsideNavigationBar()) return@post
                     scrollToSectionAndFocusRoom(sectionIndex, roomIndex)
                 }
                 return
             }
         }
+    }
+
+    private fun isFocusInsideNavigationBar(): Boolean {
+        val focused = activity?.currentFocus ?: return false
+        if (!focused.isShown) return false
+        var current: Any? = focused
+        while (current is View) {
+            if (current is TabLayout || current is TabBarView) return true
+            current = current.parent
+        }
+        return false
     }
 
     private fun scrollToSectionAndFocusRoom(sectionIndex: Int, roomIndex: Int) {

@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 右上角时间胶囊统一规格（页面/播放器共 9 处实例）：字号与内边距只在这里调，
+         改小以收紧胶囊体积、缩短数字到胶囊边缘的留白 -->
+    <dimen name="clockPillTextSize">@dimen/px40</dimen>
+    <dimen name="clockPillPaddingH">@dimen/px12</dimen>
+    <dimen name="clockPillPaddingV">@dimen/px4</dimen>
     <dimen name="px1">1dip</dimen>
     <dimen name="px2">2dip</dimen>
     <dimen name="px3">3dip</dimen>
@@ -50,10 +55,12 @@
     <dimen name="px68">68dip</dimen>
     <dimen name="px70">70dip</dimen>
     <dimen name="px72">72dip</dimen>
+    <dimen name="px76">76dip</dimen>
     <dimen name="px80">80dip</dimen>
     <dimen name="px85">85dip</dimen>
     <dimen name="px88">88dip</dimen>
     <dimen name="px90">90dip</dimen>
+    <dimen name="px96">96dip</dimen>
     <dimen name="px100">100dip</dimen>
     <dimen name="px105">105dip</dimen>
     <dimen name="px106">106dip</dimen>
@@ -75,17 +82,23 @@
     <dimen name="px200">200dip</dimen>
     <dimen name="px212">212dip</dimen>
     <dimen name="px225">225dip</dimen>
+    <dimen name="px240">240dip</dimen>
     <dimen name="px250">250dip</dimen>
+    <dimen name="px266">266dip</dimen>
     <dimen name="px280">280dip</dimen>
     <dimen name="px288">288dip</dimen>
     <dimen name="px300">300dip</dimen>
     <dimen name="px315">315dip</dimen>
     <dimen name="px316">316dip</dimen>
+    <dimen name="px320">320dip</dimen>
+    <dimen name="px330">330dip</dimen>
     <dimen name="px350">350dip</dimen>
+    <dimen name="px360">360dip</dimen>
     <dimen name="px394">394dip</dimen>
     <dimen name="px400">400dip</dimen>
     <dimen name="px450">450dip</dimen>
     <dimen name="px470">470dip</dimen>
+    <dimen name="px480">480dip</dimen>
     <dimen name="px500">500dip</dimen>
     <dimen name="px506">506dip</dimen>
     <dimen name="px558">558dip</dimen>
@@ -93,17 +106,21 @@
     <dimen name="px600">600dip</dimen>
     <dimen name="px615">615dip</dimen>
     <dimen name="px620">620dip</dimen>
+    <dimen name="px640">640dip</dimen>
     <dimen name="px650">650dip</dimen>
+    <dimen name="px660">660dip</dimen>
     <dimen name="px675">675dip</dimen>
     <dimen name="px700">700dip</dimen>
     <dimen name="px740">740dip</dimen>
     <dimen name="px800">800dip</dimen>
+    <dimen name="px860">860dip</dimen>
     <dimen name="px900">900dip</dimen>
     <dimen name="px935">935dip</dimen>
     <dimen name="px1000">1000dip</dimen>
     <dimen name="px1100">1100dip</dimen>
     <dimen name="px1200">1200dip</dimen>
     <dimen name="px1400">1400dip</dimen>
+    <dimen name="px1800">1800dip</dimen>
 
     <!-- media3 播放器内置错误提示浮层（exo_error_message，setCustomErrorMessage
          的载体）默认 14sp/32dp 小字，是全项目唯一游离在 px 池外的 UI——电视远距离

@@ -142,7 +142,10 @@ class FavoriteFolderAdapter(
                 binding.root,
                 onTopEdgeUp = onTopEdgeUp,
                 onLeftEdge = onLeftEdge,
-                onRightEdge = onRightEdge
+                onRightEdge = onRightEdge,
+                // 收藏夹列表是 list-all 全量接口无分页，最后一排 DOWN 无下一行可去：
+                // 不吞键会穿透到全窗口 focusSearch，焦点跳出列表（感知为“丢焦”）
+                onBottomEdgeDown = { true }
             )
         }
 
@@ -151,7 +154,9 @@ class FavoriteFolderAdapter(
             binding.tvTitle.isSelected = isFocused
             binding.tvTitle.text = item.title
             binding.tvCount.text = item.mediaCount.toString()
-            ImageLoader.loadSeriesCover(
+            // 卡片封面为 16:9 横版，须用 loadVideoCover；loadSeriesCover 的竖版裁剪参数
+            // (@320w_426h_1c) 会把横图先裁成竖条再被 centerCrop 放大，显示成局部放大图
+            ImageLoader.loadVideoCover(
                 imageView = binding.imageCover,
                 url = item.displayImageUrl,
                 placeholder = R.drawable.favorite_folder_cover_placeholder,

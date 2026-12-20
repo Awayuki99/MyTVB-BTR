@@ -10,7 +10,10 @@ import com.mytvb.model.user.OfficialVerifySimple
 import org.json.JSONObject
 
 data class VideoModel(
-    @SerializedName(value = "aid", alternate = ["id"])
+    // 不做 alternate=["id"]：PGC 系接口（season/section 的条目）同时下发 aid 与 id
+    // （id=episode id），Gson 按出现顺序后者覆盖，会把真实 aid 覆盖成 ep id，
+    // 导致花絮/PV 按 UGC 稿件回落播放时主键错误（issue#135）。
+    @SerializedName("aid")
     val aid: Long = 0,
     
     @SerializedName("bvid")
@@ -73,6 +76,13 @@ data class VideoModel(
     /** 推荐理由文案（官方挑的最显著互动数："4万点赞"/"1万投币"/"已关注"），卡片角标显示 */
     @SerializedName("rcmd_reason")
     val rcmdReason: String = "",
+
+    /**
+     * 动态页右上角标文案（issue#151）：单 UP 动态流条目的 badge.text（「投稿视频/
+     * 动态视频」）。B 站不下发同名 JSON 键，由 polymer feed/space 映射层运行时赋值，
+     * 其余接口条目恒为空串不显角标。
+     */
+    val dynamicBadgeText: String = "",
     
     @SerializedName("tname")
     val typeName: String = "",
@@ -158,17 +168,38 @@ data class VideoModel(
     @JsonAdapter(FlexibleBooleanAdapter::class)
     val isSteinsGate: Boolean = false,
 
+    /**
+     * 联合投稿(合作视频)标记(issue#157)。字段位置随接口而异,两路取或:
+     * - 顶层：搜索、UP 空间投稿（is_union_video，兼容 is_cooperation）；
+     * - rights.is_cooperation：热门（popular）、排行、相关推荐、稍后观看放在 rights 子对象里
+     *   （issue#198 实测，网页端与登录态均下发）。
+     * 首页推荐流（V8 / app feed）、历史、收藏都没有该字段，恒 false 不显示角标——不做逐卡
+     * 请求 view 换 staff 的兜底。
+     */
+    @SerializedName(value = "is_union_video", alternate = ["is_cooperation"])
+    @JsonAdapter(FlexibleBooleanAdapter::class)
+    private val isUnionVideoFlag: Boolean = false,
+
     @SerializedName("privilege_type")
     val privilegeType: Int = 0,
 
     @SerializedName("elec_arc_badge")
-    val elecArcBadge: String = ""
+    val elecArcBadge: String = "",
+
+    /** 充电专属档位:charging_pay.level 为充电档位代码,> 0 即充电专属视频 */
+    @SerializedName("charging_pay")
+    val chargingPay: ChargingPay? = null
 ) {
     private val _cachedIsChargingExclusive: Boolean by lazy {
         isUpowerExclusive || privilegeType > 0 || isChargingArc
                 || elecArcType == 1 || elecArcBadge == "充电专属"
+                || (chargingPay?.level ?: 0) > 0
     }
     val isChargingExclusive: Boolean get() = _cachedIsChargingExclusive
+
+    /** 联合投稿（合作视频）合并判定：顶层 flag（搜索/空间/关注动态）或 rights.is_cooperation（稍后观看） */
+    val isUnionVideo: Boolean
+        get() = isUnionVideoFlag || rights?.isCooperation == 1
 
     val isPortrait: Boolean
         get() = dimension?.isPortrait == true
@@ -288,6 +319,7 @@ data class VideoModel(
             val bangumiObj = obj.optJSONObject("bangumi")
             val dimensionObj = obj.optJSONObject("dimension")
             val rightsObj = obj.optJSONObject("rights")
+            val chargingPayObj = obj.optJSONObject("charging_pay")
             return VideoModel(
                 aid = obj.optLong("aid", obj.optLong("id", 0)),
                 bvid = obj.optString("bvid", ""),
@@ -339,7 +371,9 @@ data class VideoModel(
                 isChargingArc = obj.opt("is_charging_arc")?.let { parseFlexibleBool(it) } ?: false,
                 isSteinsGate = obj.opt("is_steins_gate")?.let { parseFlexibleBool(it) } ?: false,
                 privilegeType = obj.optInt("privilege_type", 0),
-                elecArcBadge = obj.optString("elec_arc_badge", "")
+                elecArcBadge = obj.optString("elec_arc_badge", ""),
+                chargingPay = chargingPayObj?.takeIf { it.has("level") && !it.isNull("level") }
+                    ?.let { ChargingPay(level = it.optInt("level", 0)) }
             )
         }
 
@@ -453,6 +487,12 @@ data class Stat(
     }
 }
 
+/** 充电专属档位信息:热门类流接口(popular / ranking / related)用它标记充电专属视频,不发 is_upower_exclusive(issue#198) */
+data class ChargingPay(
+    @SerializedName("level")
+    val level: Int? = null
+)
+
 data class VideoRights(
     @SerializedName("elec")
     val elec: Int = 0,
@@ -463,7 +503,10 @@ data class VideoRights(
     @SerializedName("ugc_pay")
     val ugcPay: Int = 0,
     @SerializedName("arc_pay")
-    val arcPay: Int = 0
+    val arcPay: Int = 0,
+    /** 联合投稿标记（issue#157）：稍后观看 toview 等接口把 is_cooperation 放在 rights 子对象 */
+    @SerializedName("is_cooperation")
+    val isCooperation: Int = 0
 ) {
     companion object {
         fun fromJson(obj: JSONObject): VideoRights {
@@ -472,7 +515,8 @@ data class VideoRights(
                 autoplay = obj.optInt("autoplay", 1),
                 pay = obj.optInt("pay", 0),
                 ugcPay = obj.optInt("ugc_pay", 0),
-                arcPay = obj.optInt("arc_pay", 0)
+                arcPay = obj.optInt("arc_pay", 0),
+                isCooperation = obj.optInt("is_cooperation", 0)
             )
         }
     }

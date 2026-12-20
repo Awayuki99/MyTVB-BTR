@@ -77,7 +77,7 @@ object BtrSettingsStore {
     fun saveDebugNotices(enabled: Boolean) = save(KEY_DEBUG_NOTICES, enabled.toStoredToggle())
     fun saveFloatingButton(enabled: Boolean) = save(KEY_FLOATING_BUTTON, enabled.toStoredToggle())
 
-    private fun save(key: String, value: String) = appSettings.putStringAsync(key, value)
+    private fun save(key: String, value: String) = appSettings.putStringBlocking(key, value)
     private fun sanitizeHosts(hosts: List<String>): List<String> = hosts.map { it.trim().lowercase() }
         .filter { it.isNotBlank() && (it.endsWith(".bilivideo.com") || it.endsWith(".bilivideo.cn") || it.endsWith(".bilivideo.net") || it.endsWith(".akamaized.net") || it.endsWith(".szbdyd.com") || it.endsWith(".hdslb.com")) }
         .distinct().take(32)

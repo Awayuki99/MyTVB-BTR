@@ -7,6 +7,7 @@ import com.mytvb.R
 import com.mytvb.model.episode.EpisodeModel
 import com.mytvb.model.episode.EpisodeStatModel
 import com.mytvb.model.series.EpisodesDetailModel
+import com.mytvb.model.video.VideoModel
 import com.mytvb.model.video.VideoPvModel
 import com.mytvb.model.video.detail.VideoDetailModel
 import com.mytvb.model.video.detail.UgcEpisode
@@ -66,25 +67,58 @@ class VideoPlayerEpisodeCatalogBuilder(
         val mainEpisodes = detail.episodes.orEmpty().mapIndexed { index, episode ->
             episode.toPlayableEpisode(index, detail.cover, seasonId)
         }
-        if (mainEpisodes.isNotEmpty()) {
-            return mainEpisodes
+        if (mainEpisodes.isEmpty()) {
+            return detail.section.orEmpty()
+                .flatMap { section ->
+                    section.episodes.mapIndexed { index, episode ->
+                        episode.toSectionPlayableEpisode(
+                            index = index,
+                            sectionTitle = section.title,
+                            fallbackCover = detail.cover,
+                            fallbackSeasonId = seasonId
+                        )
+                    }
+                }
         }
-        return detail.section.orEmpty()
-            .flatMap { section -> section.episodes }
-            .mapIndexed { index, episode ->
-                VideoPlayerViewModel.PlayableEpisode(
-                    cid = episode.cid,
-                    title = episode.title.ifBlank { "EP${index + 1}" },
-                    panelTitle = episode.title.ifBlank { "EP${index + 1}" },
-                    subtitle = episode.desc.ifBlank { episode.typeName },
-                    cover = episode.coverUrl.ifBlank { detail.cover },
-                    aid = episode.aid,
-                    bvid = episode.bvid,
-                    epId = episode.epid,
-                    seasonId = episode.sid.takeIf { it > 0L } ?: seasonId,
-                    source = VideoPlayerViewModel.EpisodeCatalogSource.PGC_EPISODES
-                )
+        // 花絮/PV/预告等 section 条目并入选集目录：入口点击的 epId 才能在
+        // resolvePgcEpisodeIndex 里命中，否则被回退成正片第 1 集（issue#135
+        // 「番剧的花絮看不了」——点花絮实际播正片）。连载中正片行末已由
+        // EpisodeListMerge 补「下一集预告」，按 cid 去重避免重复条目。
+        val mainCids = mainEpisodes.mapTo(mutableSetOf()) { it.cid }
+        return mainEpisodes + detail.section.orEmpty()
+            .flatMap { section ->
+                section.episodes.mapIndexed { index, episode ->
+                    episode.toSectionPlayableEpisode(
+                        index = index,
+                        sectionTitle = section.title,
+                        fallbackCover = detail.cover,
+                        fallbackSeasonId = seasonId
+                    )
+                }
             }
+            .filter { it.cid > 0L && mainCids.add(it.cid) }
+    }
+
+    private fun VideoModel.toSectionPlayableEpisode(
+        index: Int,
+        sectionTitle: String,
+        fallbackCover: String,
+        fallbackSeasonId: Long
+    ): VideoPlayerViewModel.PlayableEpisode {
+        return VideoPlayerViewModel.PlayableEpisode(
+            cid = cid,
+            title = title.ifBlank { "EP${index + 1}" },
+            panelTitle = title.ifBlank { "EP${index + 1}" },
+            subtitle = sectionTitle.ifBlank { desc.ifBlank { typeName } },
+            cover = coverUrl.ifBlank { fallbackCover },
+            aid = aid,
+            bvid = bvid,
+            // section 接口条目没有 ep_id 字段，epid 恒 0；share_url(/bangumi/play/epXX)
+            // 兜底解析出的 playbackEpId 才是真实集 id（心跳/目录命中都依赖它）。
+            epId = epid.takeIf { it > 0L } ?: playbackEpId,
+            seasonId = sid.takeIf { it > 0L } ?: fallbackSeasonId,
+            source = VideoPlayerViewModel.EpisodeCatalogSource.PGC_EPISODES
+        )
     }
 
     fun resolvePgcEpisodeIndex(
@@ -136,14 +170,19 @@ class VideoPlayerEpisodeCatalogBuilder(
         index: Int,
         view: com.mytvb.model.video.detail.VideoView
     ): VideoPlayerViewModel.PlayableEpisode {
+        val pageNo = page.takeIf { it > 0 } ?: index + 1
+        val partTitle = part.takeIf { it.isNotBlank() } ?: "P$pageNo"
         return VideoPlayerViewModel.PlayableEpisode(
             cid = cid,
-            title = part.takeIf { it.isNotBlank() } ?: "P${page.takeIf { it > 0 } ?: index + 1}",
-            panelTitle = part.takeIf { it.isNotBlank() } ?: "P${page.takeIf { it > 0 } ?: index + 1}",
-            subtitle = context.getString(R.string.player_page_p_format, page.takeIf { it > 0 } ?: index + 1),
+            title = partTitle,
+            panelTitle = partTitle,
+            subtitle = context.getString(R.string.player_page_p_format, pageNo),
             cover = view.pic,
             aid = view.aid,
             bvid = view.bvid,
+            archiveTitle = view.title.takeIf { it.isNotBlank() } ?: partTitle,
+            pageTitle = partTitle,
+            pageNo = pageNo,
             source = VideoPlayerViewModel.EpisodeCatalogSource.PAGES
         )
     }
@@ -201,12 +240,16 @@ class VideoPlayerEpisodeCatalogBuilder(
         )
         val archiveAid = firstOrNull { it.displayAid > 0L }?.displayAid ?: 0L
         val archiveBvid = firstOrNull { it.displayBvid.isNotBlank() }?.displayBvid.orEmpty()
-        // 当前稿件优先用详情页 View.title 校正（恒为渲染后的成品标题），其余候选过滤占位符模板。
-        val archiveTitle = currentArchiveTitle
-            ?.takeIf { currentBvid.isNotBlank() && archiveBvid == currentBvid }
-            ?: asSequence().mapNotNull { it.arc?.title?.let(::cleanArchiveTitle) }.firstOrNull()
-            ?: asSequence().mapNotNull { cleanArchiveTitle(it.title) }.firstOrNull()
-            ?: candidatePages.firstOrNull()?.part?.let(::cleanArchiveTitle)
+        // 合集上下文里 B 站把 ep.title 与 arc.title 都替换成 UP 二次编辑的合集标题
+        // （issue#159 实测 BV1E11xzqEQu：view.title=投稿原标题全文，ep/arc.title=「韩国妹子上海」），
+        // 合集列表应对齐官方显示编辑标题，故不再用 view.title 顶替当前稿件；
+        // view.title 降为链尾兜底——仅当前稿件且全部候选是占位符模板/空白时启用
+        // （投稿工具 {{title}} 模板串修复的保底，非当前稿件不可借用别家的 view.title）。
+        val archiveTitle =
+            asSequence().mapNotNull { it.arc?.title?.let(::cleanArchiveTitle) }.firstOrNull()
+                ?: asSequence().mapNotNull { cleanArchiveTitle(it.title) }.firstOrNull()
+                ?: candidatePages.firstOrNull()?.part?.let(::cleanArchiveTitle)
+                ?: currentArchiveTitle?.takeIf { currentBvid.isNotBlank() && archiveBvid == currentBvid }
         val archiveCover = firstOrNull { it.displayCover.isNotBlank() }?.displayCover.orEmpty()
         val archiveCid = firstOrNull { it.displayCid > 0L }?.displayCid ?: representative.displayCid
         val archivePubDate = asSequence()
@@ -241,6 +284,7 @@ class VideoPlayerEpisodeCatalogBuilder(
                     playCount = archivePlayCount,
                     danmakuCount = archiveDanmakuCount,
                     duration = archiveDuration,
+                    archiveTitle = fallbackTitle,
                     source = VideoPlayerViewModel.EpisodeCatalogSource.UGC_SEASON
                 )
             )
@@ -251,10 +295,16 @@ class VideoPlayerEpisodeCatalogBuilder(
             val pageNo = page.page.takeIf { it > 0 } ?: (index + 1)
             val partTitle = page.part?.takeIf { it.isNotBlank() }
             val baseName = archiveTitle ?: partTitle ?: "P$pageNo"
+            // issue#181：合集里多P稿件的分P名（国语原片/01…）此前被合集标题整条顶掉，
+            // 只剩「稿件标题 · Pn」，多项并排几乎无法区分。改为「P号 · 分P名 · 稿件名」：
+            // P 号和分P名前置保证扫一眼能对上，稿件名放尾随长标题滚动查看。
             val displayTitle = when {
-                // 分P标题已自带"P"前缀（如"P2 xxx"）就不重复加
-                partTitle != null && baseName == partTitle -> "$baseName"
-                else -> "$baseName · P$pageNo"
+                partTitle == null -> "$baseName · P$pageNo"
+                // 分P标题已自带 P 前缀（如"P2 xxx"）就不重复加
+                partTitle.equals("P$pageNo", ignoreCase = true) ||
+                    partTitle.equals("P-$pageNo", ignoreCase = true) -> partTitle
+                baseName == partTitle -> "P$pageNo · $partTitle"
+                else -> "P$pageNo · $partTitle · $baseName"
             }
             VideoPlayerViewModel.PlayableEpisode(
                 cid = page.cid.takeIf { it > 0L } ?: archiveCid,
@@ -268,6 +318,9 @@ class VideoPlayerEpisodeCatalogBuilder(
                 playCount = archivePlayCount,
                 danmakuCount = archiveDanmakuCount,
                 duration = page.duration.takeIf { it > 0L } ?: archiveDuration,
+                archiveTitle = baseName,
+                pageTitle = partTitle ?: "P$pageNo",
+                pageNo = pageNo,
                 source = VideoPlayerViewModel.EpisodeCatalogSource.UGC_SEASON
             )
         }

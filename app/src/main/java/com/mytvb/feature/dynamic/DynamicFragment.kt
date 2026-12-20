@@ -17,6 +17,7 @@ import com.mytvb.R
 import com.mytvb.databinding.FragmentDynamicBinding
 import com.mytvb.event.AppEventHub
 import com.mytvb.model.user.FollowingModel
+import com.mytvb.model.video.Owner
 import com.mytvb.model.video.VideoModel
 import com.mytvb.network.session.SessionStateRepository
 import com.mytvb.core.ui.base.BaseFragment
@@ -24,10 +25,12 @@ import com.mytvb.core.ui.base.OnBackPressedHandler
 import com.mytvb.core.ui.base.RecyclerViewPoolPrewarmer
 import com.mytvb.core.ui.base.VideoRecyclerViewTuning
 import com.mytvb.core.ui.base.adaptiveSpanCount
+import com.mytvb.core.ui.base.isPortraitScreen
 import android.os.SystemClock
 import com.mytvb.core.common.log.AppLog
 import com.mytvb.core.common.log.PagePerfLogger
 import com.mytvb.ui.fragment.main.MainTabFocusTarget
+import com.mytvb.ui.dialog.OwnerDetailDialog
 import com.mytvb.feature.settings.SignInFragment
 import com.mytvb.ui.activity.MainActivity
 import com.mytvb.core.ui.layout.WrapContentGridLayoutManager
@@ -87,6 +90,7 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     private var latestInitialRequestStartMs = 0L
     private var lastRenderedVideoSignature: String = ""
     private var pendingInitialVideoFocusAfterFirstDraw = false
+    private var ownerDetailDialog: OwnerDetailDialog? = null
 
     override fun getViewBinding(
         inflater: LayoutInflater,
@@ -112,6 +116,7 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     private fun setupUpList() {
         upAdapter = DynamicUpAdapter(
             onItemClick = { up -> onUpClick(up) },
+            onItemLongClick = { up -> onUpLongClick(up) },
             onItemFocused = {
                 if (!pendingVideoFocusRestoreOnResume) {
                     preferredContentFocusTarget = ContentFocusTarget.LEFT_UP_LIST
@@ -121,12 +126,17 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
             onLeftEdge = { (activity as? MainActivity)?.focusSidebarCurrentTab() == true },
             onRightEdge = { focusNearestVideoCard() },
         )
-        binding.recyclerViewLeft.layoutManager = LinearLayoutManager(requireContext())
+        val isPortrait = resources.isPortraitScreen()
+        binding.recyclerViewLeft.layoutManager = if (isPortrait) {
+            LinearLayoutManager(requireContext(), RecyclerView.HORIZONTAL, false)
+        } else {
+            LinearLayoutManager(requireContext())
+        }
         binding.recyclerViewLeft.adapter = upAdapter
         binding.recyclerViewLeft.itemAnimator = null
         binding.recyclerViewLeft.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                if (dy > 0) checkLoadMoreFollowing()
+                if (if (isPortrait) dx > 0 else dy > 0) checkLoadMoreFollowing()
             }
         })
     }
@@ -200,6 +210,38 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         viewModel.selectUp(currentUpId.toString(), pageSize, forceRefresh = wasSelected)
     }
 
+    /**
+     * 长按 UP 条目弹出其主页弹窗（[OwnerDetailDialog]）。点击（短按 OK）保持官网同款的筛选动态
+     * 语义不变；弹窗关闭后焦点回到原 UP 条目。
+     */
+    private fun onUpLongClick(up: FollowingModel) {
+        if (up.mid <= 0L || !isAdded) return
+        ownerDetailDialog?.dismiss()
+        ownerDetailDialog = OwnerDetailDialog(
+            context = requireContext(),
+            owner = Owner(
+                mid = up.mid,
+                name = up.uname,
+                face = up.face,
+                officialVerify = up.officialVerify
+            ),
+            onPlayVideo = { video, playQueue ->
+                VideoRouteNavigator.openVideo(
+                    context = requireContext(),
+                    video = video,
+                    playQueue = playQueue
+                )
+            }
+        ).apply {
+            setOnDismissListener {
+                if (ownerDetailDialog === this) {
+                    ownerDetailDialog = null
+                }
+            }
+            show()
+        }
+    }
+
     private fun onVideoClick(video: VideoModel) {
         preferredContentFocusTarget = ContentFocusTarget.RIGHT_VIDEO_LIST
         pendingVideoFocusRestoreOnResume = true
@@ -238,6 +280,13 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
             scheduleVideoFocusRestore()
         }
         if (sessionGateway.isLoggedIn() != wasLoggedInOnPause) {
+            currentUpId = 0L
+            loadData()
+            return
+        }
+        // 设置里切换了 UP 主排序（issue#142）：回到动态页按新顺序整体重拉并回到「全部动态」
+        if (viewModel.hasUpSortChanged()) {
+            AppLog.i(TAG, "DYN D9 up sort changed, reload following")
             currentUpId = 0L
             loadData()
         }
@@ -459,8 +508,10 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
                             if (event.index == 2) {
                                 currentOpenStartMs = PagePerfLogger.now()
                                 PagePerfLogger.markNow("Dynamic", "tab_reselected")
-                                currentUpId = 0L
-                                loadData()
+                                // 侧栏重选 = 刷新当前 UP 列表，与 MENU 键同款强制路径；
+                                // 不能走 loadData()（不带 forceRefresh 会被防重拦截静默不联网）
+                                swipeRefreshLayout?.isRefreshing = true
+                                refreshCurrentVideoList()
                             }
 
                         MainNavigationViewModel.Event.MenuPressed -> {
@@ -482,9 +533,30 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 appEventHub.events.collectLatest { event ->
-                    if (event == AppEventHub.Event.UserSessionChanged) {
-                        currentUpId = 0L
-                        loadData()
+                    when (event) {
+                        AppEventHub.Event.UserSessionChanged -> {
+                            currentUpId = 0L
+                            loadData()
+                        }
+                        // 设置页改了 UP 主排序（issue#142）：设置页覆盖在动态页上方时不触发底层 onResume，
+                        // 直接按新顺序重拉关注列表（绕过 loadData 的 1s 去重）
+                        AppEventHub.Event.DynamicUpSortChanged -> {
+                            AppLog.i(TAG, "DYN D9 up sort changed(event), reload following")
+                            currentUpId = 0L
+                            viewModel.loadFollowingList()
+                        }
+                        // 在用户空间/详情/UP弹窗关注或取关：取关本地移除 UP 条（接口有短缓存，
+                        // 立刻重拉可能仍返回旧数据）；关注重拉列表把新人带进来
+                        is AppEventHub.Event.UserRelationChanged -> {
+                            if (event.followed) {
+                                currentUpId = 0L
+                                viewModel.loadFollowingList()
+                            } else {
+                                AppLog.i(TAG, "DYN unfollowed mid=${event.targetMid}, remove from following list")
+                                viewModel.removeFollowingByMid(event.targetMid)
+                            }
+                        }
+                        else -> Unit
                     }
                 }
             }
@@ -566,6 +638,14 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     private fun scheduleVideoFocusRestore(retries: Int = 16) {
         binding.recyclerViewRight.post {
             if (!isAdded || view == null) {
+                return@post
+            }
+            // 「详情页优先」路由下点卡进的是 overlay：播放器返回时本页仍被 hide() 盖住
+            // （hide 不改生命周期，onResume 照常触发），此时恢复焦点只会把焦点拽进不可见
+            // 列表、反复抢走详情页焦点（issue#131）。被盖住就不恢复，回到本页时由
+            // MainActivity 的 overlay 弹出锚点恢复接管。
+            if (isHidden) {
+                pendingVideoFocusRestoreOnResume = false
                 return@post
             }
             val currentFocus = activity?.currentFocus
@@ -862,6 +942,8 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     }
 
     override fun onDestroyView() {
+        ownerDetailDialog?.dismiss()
+        ownerDetailDialog = null
         videoFocusController?.release()
         videoFocusController = null
         super.onDestroyView()

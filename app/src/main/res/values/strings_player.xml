@@ -23,9 +23,12 @@
     <string name="player_risk_control_hint">账号被风控了，请到设置中完成验证</string>
     <string name="player_minor_protection_blocked">青少年模式已拦截该视频</string>
 
+    <!-- 播放器：充电专属提示（issue#152，详情接口 is_upower_* 字段） -->
+    <string name="player_charge_exclusive_hint">充电专属视频，充电后可观看完整内容</string>
+    <string name="player_charge_ended_hint">试看结束，充电后可继续观看</string>
+
     <!-- 播放器：推荐/连播/选集 -->
     <string name="player_loading_recommendations">加载推荐中...</string>
-    <string name="player_no_recommendation">该视频无推荐</string>
     <string name="player_repeat_mode_one">单集循环</string>
     <string name="player_repeat_mode_all">顺序播放</string>
     <string name="player_no_episodes_toast">当前暂无可选分集</string>
@@ -44,6 +47,11 @@
     <!-- 播放器：空降助手（跳过片段） -->
     <string name="player_skip_segment_toast_format">已跳过：%1$s</string>
     <string name="player_mute_segment_toast_format">已静音：%1$s</string>
+    <!-- 网络性卡顿提示（issue#114 判据命中）：只提示不换线，降画质交用户决定 -->
+    <string name="player_network_stall_hint">网络卡顿，建议降低画质</string>
+    <!-- 视频解码器停摆（帧心跳判定）：重建解码器 / 重建配额用尽只提示 -->
+    <string name="player_frame_stall_recovering">画面卡住，正在自动恢复</string>
+    <string name="player_frame_stall_give_up">画面反复卡住，请切换编码或重新进入播放</string>
     <string name="player_sponsor_category_sponsor">赞助/恰饭</string>
     <string name="player_sponsor_category_intro">过场/开场动画</string>
     <!-- 官方片头片尾（pgc playurl clip_info_list），区别于空降助手社区数据 -->
@@ -116,6 +124,7 @@
     <string name="player_comment_loading">加载中…</string>
     <string name="player_comment_empty">暂无评论</string>
     <string name="player_comment_load_failed">评论加载失败</string>
+    <string name="player_comment_rate_limited">评论请求过快，稍后自动重试</string>
     <string name="player_comment_thread_empty">暂无回复</string>
     <string name="player_comment_thread_title">评论详情</string>
     <string name="player_comment_thread_section">相关回复</string>

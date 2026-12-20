@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 红果详情选集格（正在看=选中态）：聚焦/按压与 bg_hongguo_btn_detail（开始观看钮）完全同款——
+     雾底 focusFillColor + focusEdgeColor 主题色描边 px3（官方同款描边胶囊，2026-12-08 用户拍板，
+     弃 focus_fill_edge 左缘条——左条贴圆角格子观感突兀）；选中=tabBarHighlight、
+     常态=?attr/buttonBackgroundColor。圆角保留 px15（格子形态）。 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:exitFadeDuration="@android:integer/config_shortAnimTime">
+    <item android:state_pressed="true">
+        <shape>
+            <solid android:color="?attr/focusFillPressedColor"/>
+            <stroke android:width="@dimen/px3" android:color="?attr/focusEdgeColor"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+    <item android:state_focused="true">
+        <shape>
+            <solid android:color="?attr/focusFillColor"/>
+            <stroke android:width="@dimen/px3" android:color="?attr/focusEdgeColor"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+    <item android:state_selected="true">
+        <shape>
+            <solid android:color="?attr/tabBarHighlight"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <solid android:color="?attr/buttonBackgroundColor"/>
+            <!-- 常态描边出框：黑主题弹窗底(#454545)与格子底(#444444)肉眼无法区分
+                 （2026-11-28 用户反馈），中性灰描边黑白两主题都可见 -->
+            <stroke android:width="@dimen/px2" android:color="?attr/buttonStrokeColor"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+</selector>

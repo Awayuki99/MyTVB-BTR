@@ -40,6 +40,9 @@ class CctvVodWebViewHost(
 
         /** 老内核兜底：返回注入补丁后的主文档 HTML；null 表示不接管。 */
         fun mainDocumentHtml(url: String, cookie: String?): ByteArray?
+
+        /** 渲染进程崩溃/被杀：返回 true 表示已就地处理（换新 WebView），进程不退出。 */
+        fun onRenderProcessGone(didCrash: Boolean): Boolean
     }
 
     val view: View
@@ -106,9 +109,56 @@ class CctvVodWebViewHost(
         runCatching { sysWebView?.removeJavascriptInterface(name) }
     }
 
+    /**
+     * 彻底销毁 WebView（CCTV 影视播放页退出/回退原生时调用）。
+     *
+     * 原实现只做 `loadUrl("about:blank") + destroy()`，漏了停加载、清历史/缓存和
+     * 剥离子 View——播放 H5 视频后页面渲染树与媒体缓冲会留到 GC 前（数十 MB）。
+     * 顺序：`stopLoading()` 必须在切空白页之前，否则空白导航自己被停住、页面不卸载。
+     */
     fun destroy() {
-        runCatching { x5WebView?.let { it.loadUrl("about:blank"); it.destroy() } }
-        runCatching { sysWebView?.let { it.loadUrl("about:blank"); it.destroy() } }
+        x5WebView?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.clearHistory()
+                wv.clearCache(true)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        sysWebView?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.clearHistory()
+                wv.clearCache(true)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        x5WebView = null
+        sysWebView = null
+        customViewCallback = null
+    }
+
+    /** 渲染进程已崩溃/被杀后的销毁：不能走 [destroy] 的 about:blank（会白白拉起新渲染进程），只剥离与 destroy。 */
+    fun destroyAfterRenderCrash() {
+        x5WebView?.let { wv ->
+            runCatching {
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        sysWebView?.let { wv ->
+            runCatching {
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        x5WebView = null
+        sysWebView = null
+        customViewCallback = null
     }
 
     fun setVisible(visible: Boolean) {
@@ -232,6 +282,12 @@ class CctvVodWebViewHost(
                     listener.onMainFrameError(error?.description?.toString().orEmpty())
                 }
             }
+
+            // 返回 true 让 :web 进程在渲染进程崩溃/被杀后不被系统连坐杀掉
+            override fun onRenderProcessGone(
+                view: android.webkit.WebView,
+                detail: android.webkit.RenderProcessGoneDetail
+            ): Boolean = listener.onRenderProcessGone(detail.didCrash())
         }
         wv.webChromeClient = object : android.webkit.WebChromeClient() {
             override fun onShowCustomView(
@@ -335,6 +391,12 @@ class CctvVodWebViewHost(
                     listener.onMainFrameError(error?.description?.toString().orEmpty())
                 }
             }
+
+            // 与系统内核同款：返回 true 保住进程（SDK 44286 有该嵌套接口）
+            override fun onRenderProcessGone(
+                view: com.tencent.smtt.sdk.WebView?,
+                detail: com.tencent.smtt.sdk.WebViewClient.RenderProcessGoneDetail?
+            ): Boolean = listener.onRenderProcessGone(detail?.didCrash() ?: true)
         }
         wv.webChromeClient = object : com.tencent.smtt.sdk.WebChromeClient() {
             override fun onShowCustomView(

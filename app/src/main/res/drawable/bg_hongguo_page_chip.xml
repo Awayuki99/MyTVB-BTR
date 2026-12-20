@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 红果详情选集分页 chip（当前页=选中态）：聚焦/按压=官方同款实心主题色胶囊
+     （tabFocusHighlight，2026-12-08 用户拍板，弃 focus_fill_edge 雾底+左条）；
+     选中态 tabBarHighlight 亮块保留，并叠紫色横线（underline：居中宽 px56 高 px5
+     colorAccent，底边内缩 px8 上移）——聚焦+选中组合项单独列出，
+     保证当前页 chip 聚焦时横线不消失（否则焦点一落上去激活标记就闪没）。 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:exitFadeDuration="@android:integer/config_shortAnimTime">
+    <item android:state_pressed="true">
+        <shape>
+            <solid android:color="?attr/tabFocusHighlight"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+    <item android:state_focused="true" android:state_selected="true">
+        <layer-list>
+            <item>
+                <shape>
+                    <solid android:color="?attr/tabFocusHighlight"/>
+                    <corners android:radius="@dimen/px15"/>
+                </shape>
+            </item>
+            <item android:bottom="@dimen/px8" android:gravity="bottom|center_horizontal">
+                <shape>
+                    <size android:width="@dimen/px56" android:height="@dimen/px5"/>
+                    <corners android:radius="@dimen/px5"/>
+                    <solid android:color="?attr/colorAccent"/>
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item android:state_focused="true">
+        <shape>
+            <solid android:color="?attr/tabFocusHighlight"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+    <item android:state_selected="true">
+        <layer-list>
+            <item>
+                <shape>
+                    <solid android:color="?attr/tabBarHighlight"/>
+                    <corners android:radius="@dimen/px15"/>
+                </shape>
+            </item>
+            <item android:bottom="@dimen/px8" android:gravity="bottom|center_horizontal">
+                <shape>
+                    <size android:width="@dimen/px56" android:height="@dimen/px5"/>
+                    <corners android:radius="@dimen/px5"/>
+                    <solid android:color="?attr/colorAccent"/>
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item>
+        <shape>
+            <solid android:color="?attr/buttonBackgroundColor"/>
+            <!-- 常态描边出框：黑主题弹窗底(#454545)与 chip 底(#444444)肉眼无法区分
+                 （2026-11-28 用户反馈），中性灰描边黑白两主题都可见 -->
+            <stroke android:width="@dimen/px2" android:color="?attr/buttonStrokeColor"/>
+            <corners android:radius="@dimen/px15"/>
+        </shape>
+    </item>
+</selector>

@@ -3,17 +3,26 @@
 package com.mytvb.core.common.update
 
 import com.mytvb.core.common.format.NumberUtils
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.os.Build
 import androidx.core.content.FileProvider
 import com.mytvb.BuildConfig
 import com.mytvb.core.common.log.AppLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -31,8 +40,8 @@ import kotlin.time.Duration.Companion.milliseconds
 
 object ApkUpdater {
 
-    private const val GITHUB_OWNER = "qianxuntudou-ops"
-    private const val GITHUB_REPO = "MyTVB"
+    private const val GITHUB_OWNER = "nitansde"
+    private const val GITHUB_REPO = "MyTVB-Speed-Boost"
     private const val RELEASE_API_URL =
         "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
@@ -55,27 +64,78 @@ object ApkUpdater {
 
     private const val COOLDOWN_MS = 5_000L
     private const val TAG = "ApkUpdater"
-    private const val UPDATE_DIR_NAME = "update"
+
+    /** version.json 热更镜像条数上限：太多只会拉长逐源尝试的总耗时 */
+    private const val MAX_REMOTE_MIRRORS = 8
+
+    /** 慢源看门狗：每 10 秒采样一次平均速度，低于 80KB/s 且远未下完就换下一个候选 */
+    private const val WATCHDOG_WINDOW_MS = 10_000L
+    private const val WATCHDOG_MIN_BYTES_PER_SEC = 80L * 1024L
+
+    /** 分片并发数：实测 4 片 ~98KB/s、8 片 ~168KB/s，8 片为边际收益甜点 */
+    private const val SHARD_COUNT = 8
 
     /**
      * GitHub release 资产下载镜像（国内加速；前缀拼接到原始直链前，如
-     * https://ghfast.top/https://github.com/.../xxx.apk）。GitHub 直连永远作为最后兜底。
-     * 2026-10-29 真实 APK 直连实测三轮：ghfast(~2MB/s 稳)、gh.ddlc.top(~2.7MB/s)为
-     * 第一梯队；ghproxy.net 慢(~300KB/s)但通；boki 抖动剧烈(2.4MB/s↔15KB/s)垫底。
-     * gh-proxy.com 持续 403、akams/dgithub/ygxz/99988866/gitmirror 等直连全灭，均不收。
-     * 镜像属公益服务，快慢随时间漂移，列表需定期复核（地址发布站：ghproxy.link）。
+     * https://gh-proxy.com/https://github.com/.../xxx.apk）。GitHub 直连永远作为最后兜底。
+     * 2026-11-24 真实 APK 实测（Range 2MB × 3 轮，单线程）：
+     * gh-proxy.com ~1.8-2.2MB/s（10-29 曾持续 403，已恢复，现为第一梯队）；
+     * ghfast.top ~380KB/s 稳；gh.monlor.com ~280-470KB/s；gh-proxy.cc ~100-170KB/s 偶发超时；
+     * ghproxy.net 已降到 ~40-100KB/s；gh.ddlc.top 429 限流；github.boki.moe 反复抖动(≈6KB/s)垫底。
+     * 镜像属公益服务，快慢随时间漂移；version.json 的 apk_mirrors 可热更覆盖本列表（见下），
+     * 不发版即可换源。定期复核地址发布站：ghproxy.link。
+     *
+     * 注意：这里的顺序只是「默认优先级」，实际下载还有慢源看门狗
+     * （[WATCHDOG_MIN_BYTES_PER_SEC]）——首个源若龟速会自动切下一个，不必靠列表顺序兜住。
      */
     private val DOWNLOAD_MIRRORS = listOf(
+        "https://gh-proxy.com/",
         "https://ghfast.top/",
-        "https://gh.ddlc.top/",
+        "https://gh.monlor.com/",
+        "https://gh-proxy.cc/",
         "https://ghproxy.net/",
+        "https://gh.ddlc.top/",
         "https://github.boki.moe/",
     )
+
+    /**
+     * version.json 可选 `apk_mirrors` 下发的镜像（热更，2026-11-24 起）。
+     * 与内置列表合并（热更在前、内置兜底、去重）；字段缺失/全非法时回落内置。
+     * 只存内存：每次检查更新都会重新拉 version.json，下次会话自动再生效，无需持久化。
+     */
+    @Volatile
+    private var remoteMirrors: List<String> = emptyList()
+
+    /** 当前生效镜像：热更列表 + 内置列表，按归一化地址去重。 */
+    private fun activeMirrors(): List<String> {
+        val merged = LinkedHashSet<String>()
+        (remoteMirrors + DOWNLOAD_MIRRORS).forEach { merged += it }
+        return merged.toList()
+    }
+
+    /**
+     * 校验 version.json 的 apk_mirrors：必须是 https://host[/path]/ 形态，自动补尾部斜杠；
+     * 去重、最多 [MAX_REMOTE_MIRRORS] 条；非法项剔除。空/全非法返回空列表（= 回落内置）。
+     * 入参为纯字符串列表（调用方从 JSONArray 摊平），便于脱离 org.json 做单测。
+     */
+    internal fun parseMirrorList(items: List<String>): List<String> {
+        val result = LinkedHashSet<String>()
+        for (item in items) {
+            val trimmed = item.trim().trim('"').trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true)) continue
+            val host = trimmed.removePrefix("https://").removePrefix("HTTPS://").trimEnd('/')
+            if (host.isBlank() || host.contains(' ')) continue
+            if (!host.substringBefore('/').contains('.')) continue
+            result += "https://$host/"
+            if (result.size >= MAX_REMOTE_MIRRORS) break
+        }
+        return result.toList()
+    }
 
     /** 下载候选 URL：GitHub 直链时镜像在前、直连兜底；非 GitHub 直链原样单候选。 */
     private fun downloadCandidates(url: String): List<String> =
         if (url.startsWith("https://github.com/")) {
-            DOWNLOAD_MIRRORS.map { it + url } + url
+            activeMirrors().map { it + url } + url
         } else {
             listOf(url)
         }
@@ -224,6 +284,20 @@ object ApkUpdater {
         check(apkName.isNotBlank()) { "version.json apk 为空" }
         // latest/download/<资产名>：version.json 与 APK 同属 latest release，无需感知 tag 名
         val apkUrl = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest/download/$apkName"
+        // 镜像热更（可选）：字段缺失保留上一次下发的值；存在但全非法则回落内置列表
+        json.optJSONArray("apk_mirrors")?.let { rawMirrors ->
+            remoteMirrors = parseMirrorList(
+                (0 until rawMirrors.length()).map { rawMirrors.optString(it, "") }
+            )
+            if (remoteMirrors.isEmpty()) {
+                AppLog.w(TAG, "apk_mirrors invalid, fallback to builtin list")
+            } else {
+                AppLog.i(
+                    TAG,
+                    "mirrors hot-updated count=${remoteMirrors.size} first=${remoteMirrors.first().take(48)}"
+                )
+            }
+        }
         return ReleaseInfo(
             versionName = versionName,
             apkUrl = apkUrl,
@@ -317,8 +391,8 @@ object ApkUpdater {
      * 版本比对走 parseVersion 归一化：GitHub tag 带 v 前缀而 APK 内 versionName 不带，
      * 裸字符串比对永远不命中。
      */
-    fun findDownloadedApk(context: Context, versionName: String): File? {
-        val apk = File(File(context.cacheDir, UPDATE_DIR_NAME), "update.apk")
+    fun findDownloadedApk(context: Context, versionName: String, dir: File = UpdateStorage.internalDir(context)): File? {
+        val apk = File(dir, "update.apk")
         if (!apk.isFile || apk.length() == 0L) return null
         val remote = parseVersion(versionName) ?: return null
         val info = runCatching {
@@ -341,16 +415,17 @@ object ApkUpdater {
      */
     fun cleanupStaleDownload(context: Context) {
         Thread {
-            val dir = File(context.applicationContext.cacheDir, UPDATE_DIR_NAME)
+            val dir = UpdateStorage.internalDir(context.applicationContext)
             if (!dir.exists()) return@Thread
             val deleted = dir.deleteRecursively()
             AppLog.i(TAG, "cleanupStaleDownload dir=$dir deleted=$deleted")
         }.apply { isDaemon = true }.start()
     }
 
-    suspend fun downloadApkToCache(
+    suspend fun downloadApk(
         context: Context,
         url: String,
+        targetDir: File,
         onProgress: (Progress) -> Unit,
     ): File {
         // 逐候选换源重试（镜像→…→直连）：国内访问 GitHub 直链经常龟速/失败，
@@ -360,9 +435,12 @@ object ApkUpdater {
         for ((index, candidate) in candidates.withIndex()) {
             currentCoroutineContext().ensureActive()
             if (index == 0) onProgress(Progress.Connecting)
+            // 最后一个候选（GitHub 直连）没有「下一个源」可换，慢源看门狗不能打断它，
+            // 否则镜像全灭时连龟速直连也下不完。同理，只剩 1 个候选时全程放行。
+            val allowSlow = index == candidates.lastIndex
             try {
-                AppLog.i(TAG, "download attempt ${index + 1}/${candidates.size} via=${candidate.take(64)}")
-                return downloadApkToCacheOnce(context, candidate, onProgress)
+                AppLog.i(TAG, "download attempt ${index + 1}/${candidates.size} via=${candidate.take(64)} dir=${targetDir.absolutePath}")
+                return downloadApkOnce(context, candidate, targetDir, onProgress, allowSlow = allowSlow)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 lastError = t
@@ -376,17 +454,54 @@ object ApkUpdater {
         throw lastError ?: IllegalStateException("download failed")
     }
 
-    private suspend fun downloadApkToCacheOnce(
+    /** 慢源看门狗触发：已下了一部分但速度远低于阈值，换下一个候选重下。 */
+    private class SlowSourceException(message: String) : IOException(message)
+
+    private suspend fun downloadApkOnce(
         context: Context,
         url: String,
+        targetDir: File,
         onProgress: (Progress) -> Unit,
+        allowSlow: Boolean = false,
     ): File {
-        val dir = File(context.cacheDir, UPDATE_DIR_NAME).apply { mkdirs() }
+        val dir = targetDir.apply { mkdirs() }
+        check(dir.isDirectory) { "target dir unavailable: ${dir.absolutePath}" }
         val part = File(dir, "update.apk.part")
         val target = File(dir, "update.apk")
         runCatching { part.delete() }
         runCatching { target.delete() }
 
+        // 分片并发：实测 CN→GitHub 单连接 ~23KB/s，8 分片并行 ~168KB/s（2026-12-13 电脑
+        // 网络实测）。候选（镜像/直连）逐个 Range 探测：支持 Range（回 Content-Range）
+        // 才走分片，探测失败自动回落单流+原看门狗逻辑，镜像兼容性参差由回落兜住。
+        val probedTotal = probeTotalSize(url)
+        if (probedTotal != null) {
+            downloadSharded(url, part, probedTotal, onProgress)
+        } else {
+            downloadSingleStream(url, part, onProgress, allowSlow)
+        }
+
+        check(part.exists() && part.length() > 0) { "downloaded file is empty" }
+        // U 盘（FUSE/部分 ROM）上 renameTo 可能失败；同目录复制再删源，语义等价
+        if (!part.renameTo(target)) {
+            AppLog.w(TAG, "rename failed, fallback copy part=${part.length()}")
+            runCatching { target.delete() }
+            part.inputStream().use { input ->
+                target.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+            }
+            check(target.length() == part.length()) { "copy size mismatch" }
+            part.delete()
+        }
+        return target
+    }
+
+    /** 原单流下载（Range 探测失败/不支持时的兜底，原换源/看门狗逻辑不变）。 */
+    private suspend fun downloadSingleStream(
+        url: String,
+        part: File,
+        onProgress: (Progress) -> Unit,
+        allowSlow: Boolean = false,
+    ) {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
@@ -408,6 +523,11 @@ object ApkUpdater {
                         var speedAtMs = System.currentTimeMillis()
                         var speedBytes = 0L
                         var bytesPerSecond = 0L
+                        // 慢源看门狗：10 秒窗口平均速度低于阈值且远未下完 → 判定为龟速源，
+                        // 交给候选链换下一个镜像（此前只有抛异常才换源，"慢"会一路慢到底，
+                        // 用户实测一次更新要 5-10 分钟）。
+                        var watchdogStartMs = System.currentTimeMillis()
+                        var watchdogBytes = 0L
 
                         while (true) {
                             ensureActive()
@@ -415,6 +535,7 @@ object ApkUpdater {
                             if (read <= 0) break
                             output.write(buf, 0, read)
                             downloaded += read
+                            watchdogBytes += read
 
                             speedBytes += read
                             val nowMs = System.currentTimeMillis()
@@ -424,6 +545,22 @@ object ApkUpdater {
                                     (speedBytes * 1_000L / speedElapsedMs.coerceAtLeast(1)).coerceAtLeast(0)
                                 speedBytes = 0L
                                 speedAtMs = nowMs
+                            }
+
+                            if (!allowSlow) {
+                                val windowMs = nowMs - watchdogStartMs
+                                if (windowMs >= WATCHDOG_WINDOW_MS) {
+                                    val windowBps = watchdogBytes * 1_000L / windowMs.coerceAtLeast(1)
+                                    // 已过半就不打断：剩下不多，换源重下反而更慢
+                                    val farFromDone = total?.let { downloaded < it / 2 } ?: (downloaded < 2L * 1024 * 1024)
+                                    if (farFromDone && windowBps < WATCHDOG_MIN_BYTES_PER_SEC) {
+                                        throw SlowSourceException(
+                                            "slow source: ${windowBps / 1024}KB/s at ${downloaded}B/${total ?: -1L}B"
+                                        )
+                                    }
+                                    watchdogStartMs = nowMs
+                                    watchdogBytes = 0L
+                                }
                             }
 
                             if (nowMs - lastEmitAtMs >= 200) {
@@ -444,11 +581,166 @@ object ApkUpdater {
         }
 
         check(part.exists() && part.length() > 0) { "downloaded file is empty" }
-        check(part.renameTo(target)) { "rename failed" }
-        return target
     }
 
-    fun installApk(context: Context, apkFile: File) {
+    /**
+     * 分片并发下载（镜像/直连候选通用，Range 探测通过才走）。
+     * 实测（2026-12-13，与模拟器同网络）：CN→GitHub 单连接 ~23KB/s，8 分片并行
+     * ~168KB/s（7.3x），10.6MB 由 ~7.5 分钟缩到 ~1 分钟；4 分片 ~98KB/s，8 片为
+     * 边际收益甜点。public 镜像/直链均不涉及任何凭据。
+     * 分片落独立临时文件（多协程不共享写句柄），全部就绪后按序拼接；
+     * 已完整分片跳过（片级断点续传），片失败自动重试一次。
+     */
+    private suspend fun downloadSharded(
+        url: String,
+        part: File,
+        total: Long,
+        onProgress: (Progress) -> Unit,
+    ) {
+        val shardDir = File(part.parentFile, "shards").apply { mkdirs() }
+        val ranges = (0 until SHARD_COUNT).map { i ->
+            val start = total * i / SHARD_COUNT
+            val end = (total * (i + 1) / SHARD_COUNT).coerceAtMost(total) - 1
+            i to (start..end)
+        }.filter { (_, r) -> !r.isEmpty() }
+
+        val downloaded = AtomicLong(0L)
+        // 片级断点续传：已完整的分片直接计入进度
+        ranges.forEach { (i, r) ->
+            val f = File(shardDir, "shard_$i")
+            if (f.isFile && f.length() == (r.last - r.first + 1)) downloaded.addAndGet((r.last - r.first + 1))
+        }
+
+        coroutineScope {
+            val reporter = launch(Dispatchers.IO) {
+                var lastAt = System.currentTimeMillis()
+                var lastBytes = downloaded.get()
+                while (isActive) {
+                    delay(300)
+                    val now = System.currentTimeMillis()
+                    val cur = downloaded.get()
+                    val elapsed = (now - lastAt).coerceAtLeast(1)
+                    val speed = ((cur - lastBytes) * 1000 / elapsed).coerceAtLeast(0)
+                    lastAt = now
+                    lastBytes = cur
+                    onProgress(Progress.Downloading(downloadedBytes = cur, totalBytes = total, bytesPerSecond = speed))
+                }
+            }
+            try {
+                ranges.map { (i, r) ->
+                    async(Dispatchers.IO) {
+                        val f = File(shardDir, "shard_$i")
+                        var done = f.isFile && f.length() == (r.last - r.first + 1)
+                        var attempt = 0
+                        while (!done && attempt < 2) {
+                            try {
+                                f.delete()
+                                fetchShard(url, r, f, downloaded)
+                                done = true
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                attempt++
+                                downloaded.addAndGet(-f.length().coerceAtLeast(0))
+                                if (attempt >= 2) throw t
+                            }
+                        }
+                    }
+                }.awaitAll()
+            } finally {
+                reporter.cancel()
+            }
+        }
+        part.outputStream().use { out ->
+            ranges.forEach { (i, _) ->
+                File(shardDir, "shard_$i").inputStream().use { it.copyTo(out, 128 * 1024) }
+            }
+        }
+        shardDir.deleteRecursively()
+        check(part.length() == total) { "sharded size mismatch: ${part.length()} != $total" }
+    }
+
+    /** 单分片 Range 下载：出流逐块写文件并累计总进度。 */
+    private fun fetchShard(url: String, range: LongRange, file: File, downloaded: AtomicLong) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Range", "bytes=${range.first}-${range.last}")
+            .get()
+            .build()
+        okHttp.newCall(req).execute().use { r ->
+            check(r.isSuccessful) { "HTTP ${r.code} ${r.message}" }
+            val body = r.body ?: error("empty body")
+            file.outputStream().use { out ->
+                val buf = ByteArray(64 * 1024)
+                body.byteStream().use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        downloaded.addAndGet(n.toLong())
+                    }
+                }
+            }
+        }
+        check(file.length() == range.last - range.first + 1) {
+            "shard size mismatch: ${file.length()} != ${range.last - range.first + 1}"
+        }
+    }
+
+    /**
+     * Range 探测总大小：GET bytes=0-0 拿 Content-Range 的总长（GitHub 直链/多数镜像
+     * 支持并透传 Range）。探测失败返回 null（调用方回落单流下载）。
+     */
+    private fun probeTotalSize(url: String): Long? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Range", "bytes=0-0")
+            .get()
+            .build()
+        return runCatching {
+            okHttp.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) {
+                    AppLog.w(TAG, "probe not successful: ${r.code}")
+                    return null
+                }
+                val cr = r.header("Content-Range")
+                if (cr == null) {
+                    AppLog.w(TAG, "probe no Content-Range (code=${r.code})")
+                    return null
+                }
+                cr.substringAfter('/')?.trim()?.toLongOrNull()
+            }
+        }.onFailure { AppLog.w(TAG, "probe failed: ${it.message}") }.getOrNull()
+    }
+
+    /**
+     * 拉起系统安装界面。
+     *
+     * 内部分缓存走的仍是历史链路（FileProvider + ACTION_VIEW），零改动零风险；
+     * U 盘上的包不在 FileProvider 的映射范围内（`<external-files-path>` 只覆盖主存储的
+     * 应用专属目录，多卷 U 盘不在内），改用 PackageInstaller Session 流式写入安装会话，
+     * 完全绕开文件 Uri 与跨进程读权限，任何卷都可装。
+     *
+     * @return true=已提交安装（含等待用户确认）；false=提交失败，调用方应提示
+     *         「已保存到 <路径>，可用文件管理器手动安装」
+     */
+    suspend fun installApk(context: Context, apkFile: File): Boolean {
+        val appContext = context.applicationContext
+        if (UpdateStorage.isInternalDir(appContext, apkFile.parentFile ?: apkFile)) {
+            AppLog.i(TAG, "install via FileProvider path=${apkFile.absolutePath} size=${apkFile.length()}")
+            return withContext(Dispatchers.Main) {
+                runCatching { launchInstaller(appContext, apkFile) }
+                    .onFailure { AppLog.w(TAG, "install via FileProvider failed: ${it.message}") }
+                    .isSuccess
+            }
+        }
+        val submitted = withContext(Dispatchers.IO) { installViaSession(appContext, apkFile) }
+        AppLog.i(TAG, "install via session path=${apkFile.absolutePath} submitted=$submitted")
+        return submitted
+    }
+
+    private fun launchInstaller(context: Context, apkFile: File) {
         val authority = "${context.packageName}.fileprovider"
         val uri = FileProvider.getUriForFile(context, authority, apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -458,6 +750,36 @@ object ApkUpdater {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+    }
+
+    private fun installViaSession(context: Context, apkFile: File): Boolean {
+        return try {
+            val installer = context.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setSize(apkFile.length())
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                apkFile.inputStream().use { input ->
+                    session.openWrite("base.apk", 0, apkFile.length()).use { output ->
+                        input.copyTo(output, 64 * 1024)
+                        session.fsync(output)
+                    }
+                }
+                val resultIntent = Intent(context, UpdateInstallReceiver::class.java).apply {
+                    action = UpdateInstallReceiver.ACTION_INSTALL_RESULT
+                    putExtra(UpdateInstallReceiver.EXTRA_APK_PATH, apkFile.absolutePath)
+                }
+                // API 31+ 必须显式声明 mutable：安装器要向该 Intent 里回填用户确认意图
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val pending = PendingIntent.getBroadcast(context, sessionId, resultIntent, flags)
+                session.commit(pending.intentSender)
+            }
+            true
+        } catch (t: Throwable) {
+            AppLog.e(TAG, "install via session failed", t)
+            false
+        }
     }
 
     private fun parseVersion(raw: String): List<Int>? {

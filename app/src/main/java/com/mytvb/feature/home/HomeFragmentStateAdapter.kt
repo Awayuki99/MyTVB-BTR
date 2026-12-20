@@ -5,44 +5,54 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Lifecycle
 import androidx.viewpager2.adapter.FragmentStateAdapter
 import com.mytvb.MyBLBLApplication
-import com.mytvb.R
+
+/**
+ * 首页二级 tab 配置项，由 [HomeTabPrefs] 按用户配置（显示/隐藏 + 排序）生成。
+ * itemId 全局稳定（与位置无关）：改配置时走 FragmentStateAdapter 的 itemId diff，
+ * 未移除的页及其数据/滚动位置原样保留，隐藏/新增的页按需创建或销毁。
+ */
+data class HomeTabSpec(
+    val itemId: Long,
+    val titleRes: Int,
+    val factory: () -> Fragment
+)
 
 class HomeFragmentStateAdapter(
     private val fragmentManager: FragmentManager,
-    lifecycle: Lifecycle
+    lifecycle: Lifecycle,
+    initialSpecs: List<HomeTabSpec>
 ) : FragmentStateAdapter(fragmentManager, lifecycle) {
 
-    private val titles = listOf(
-        R.string.recommend,
-        R.string.hot,
-        R.string.animation,
-        R.string.film_and_television
-    )
+    private var currentSpecs: List<HomeTabSpec> = initialSpecs
 
-    override fun getItemCount(): Int = titles.size
+    val specs: List<HomeTabSpec> get() = currentSpecs
+
+    override fun getItemCount(): Int = currentSpecs.size
 
     override fun createFragment(position: Int): Fragment {
-        return when (position) {
-            0 -> RecommendListFragment.newInstance()
-            1 -> HotListFragment.newInstance()
-            2 -> HomeLaneFragment.newInstance(HomeLaneFragment.TYPE_ANIMATION)
-            else -> HomeLaneFragment.newInstance(HomeLaneFragment.TYPE_CINEMA)
-        }
+        return currentSpecs[position].factory()
     }
 
-    override fun getItemId(position: Int): Long = position.toLong()
+    override fun getItemId(position: Int): Long = currentSpecs[position].itemId
 
-    override fun containsItem(itemId: Long): Boolean = itemId in 0 until titles.size
+    override fun containsItem(itemId: Long): Boolean = currentSpecs.any { it.itemId == itemId }
 
     fun getCurrentFragment(position: Int): Fragment? {
-        if (position < 0 || position >= titles.size) return null
+        if (position < 0 || position >= currentSpecs.size) return null
         val fragmentTag = "f${getItemId(position)}"
         return fragmentManager.findFragmentByTag(fragmentTag)
     }
 
     fun getPageTitle(position: Int): CharSequence? {
-        return titles.getOrNull(position)?.takeIf { it != 0 }?.let {
+        return currentSpecs.getOrNull(position)?.titleRes?.let {
             MyBLBLApplication.instance.getString(it)
         }
+    }
+
+    /** 换 tab 配置（设置弹窗确认后）：itemId 未变的页保留，移除的销毁，新增的按需创建。 */
+    fun updateSpecs(newSpecs: List<HomeTabSpec>) {
+        if (newSpecs == currentSpecs) return
+        currentSpecs = newSpecs
+        notifyDataSetChanged()
     }
 }

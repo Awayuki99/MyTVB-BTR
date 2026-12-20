@@ -1,5 +1,7 @@
 package com.mytvb.ui.dialog
 
+import com.mytvb.core.ui.video.resolveThemedTextColor
+
 import android.content.Context
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -16,6 +18,7 @@ import com.mytvb.R
 import com.mytvb.core.ui.decoration.LinearSpacingItemDecoration
 import com.mytvb.databinding.DialogActionBinding
 import com.mytvb.model.favorite.FavoriteFolderModel
+import com.mytvb.model.favorite.planFavoriteDeal
 import com.mytvb.network.session.ActionError
 import com.mytvb.network.session.SessionStateRepository
 import com.mytvb.repository.FavoriteRepository
@@ -31,6 +34,7 @@ import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import com.mytvb.core.ui.base.DialogWindowFit
+import com.mytvb.core.ui.focus.dispatchNavKeyWithSound
 
 class PlayerActionDialog(
     context: Context,
@@ -52,6 +56,19 @@ class PlayerActionDialog(
     private var isCoined = false
     private var isInWatchLater = false
     private var selectedCoinMultiply = loadCoinMultiply()
+    private var tripleActionTriggered = false
+    private var tripleLikeKeyDownAllowed = false
+    private var tripleKeyDownEventTime = 0L
+
+    // 长按点赞一键三连（issue#171）：三圈套点赞/投币/收藏图标转满 2s 触发，中途松手快速回退
+    private val tripleStartRunnable = Runnable {
+        binding.viewTripleProgress.ringSpread = true
+        binding.viewTripleProgress.onComplete = {
+            tripleActionTriggered = true
+            performTripleAction()
+        }
+        binding.viewTripleProgress.start()
+    }
 
     init {
         supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -71,26 +88,52 @@ class PlayerActionDialog(
         }
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun initListeners() {
         binding.buttonLike.setOnClickListener {
-            if (!checkLogin()) return@setOnClickListener
-            scope.launch {
-                runCatching {
-                    videoRepository.like(aid, safeBvid, if (isLiked) 2 else 1)
-                }.onSuccess { response ->
-                    if (response.isSuccess) {
-                        isLiked = !isLiked
-                        renderState()
-                        AppToast.show(context,if (isLiked) context.getString(R.string.liked_) else context.getString(R.string.like))
-                    } else {
-                        AppLog.w("PlayerAction", "like failed: code=${response.code}, message=${response.message}")
-                        handleActionError(response.code, response.message)
-                    }
-                }.onFailure {
-                    AppLog.e("PlayerAction", "like failed", it)
-                    toast(it.message ?: context.getString(R.string.dialog_action_failed))
+            if (tripleActionTriggered) return@setOnClickListener
+            performLike()
+        }
+        binding.buttonLike.setOnLongClickListener {
+            if (!checkLogin()) return@setOnLongClickListener true
+            tripleActionTriggered = false
+            tripleStartRunnable.run()
+            true
+        }
+        binding.buttonLike.setOnTouchListener { _, event ->
+            if (event.action == android.view.MotionEvent.ACTION_UP || event.action == android.view.MotionEvent.ACTION_CANCEL) {
+                if (binding.viewTripleProgress.visibility == View.VISIBLE && !tripleActionTriggered) {
+                    binding.viewTripleProgress.cancel()
                 }
             }
+            false
+        }
+        binding.buttonLike.setOnKeyListener { v, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    // 同一 KeyEvent 会被系统在长按超时(400ms)时经 dispatchKeyLongPress 二次派发，
+                    // eventTime 相同即跳过，否则 500ms 计时被重置成 900ms 致长按看似无效
+                    if (event.eventTime != tripleKeyDownEventTime) {
+                        tripleKeyDownEventTime = event.eventTime
+                        tripleLikeKeyDownAllowed = checkLogin()
+                        if (tripleLikeKeyDownAllowed) {
+                            tripleActionTriggered = false
+                            v.removeCallbacks(tripleStartRunnable)
+                            v.postDelayed(tripleStartRunnable, 500)
+                        }
+                    }
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    v.removeCallbacks(tripleStartRunnable)
+                    val wasLongPress = binding.viewTripleProgress.visibility == View.VISIBLE
+                    if (wasLongPress) {
+                        binding.viewTripleProgress.cancel()
+                    }
+                    if (tripleLikeKeyDownAllowed && !tripleActionTriggered && !wasLongPress) {
+                        performLike()
+                    }
+                }
+                true
+            } else false
         }
 
         binding.buttonCoin.setOnClickListener {
@@ -101,7 +144,13 @@ class PlayerActionDialog(
             }
             scope.launch {
                 runCatching {
-                    videoRepository.giveCoin(aid, safeBvid, multiply = selectedCoinMultiply, selectLike = 0)
+                    // 投币同时点赞（issue#140）：与详情页同款开关，走接口原生 select_like
+                    val alsoLike = !isLiked && appSettings.getCachedString("coin_also_like") != "关"
+                    videoRepository.giveCoin(
+                        aid, safeBvid,
+                        multiply = selectedCoinMultiply,
+                        selectLike = if (alsoLike) 1 else 0
+                    )
                 }.onSuccess { response ->
                     if (response.isSuccess) {
                         isCoined = true
@@ -134,22 +183,26 @@ class PlayerActionDialog(
                     toast(context.getString(R.string.dialog_favorite_folder_not_loaded))
                     return@launch
                 }
-                val folderResult = favoriteRepository.getFavoriteFolders(currentUserMid)
+                val folderResult = favoriteRepository.getFavoriteFolders(currentUserMid, rid = aid)
                 val folders = folderResult.getOrNull()?.data?.list.orEmpty()
-                val defaultFolder = folders.firstOrNull()
-                if (defaultFolder == null) {
+                if (folders.isEmpty()) {
                     toast(context.getString(R.string.dialog_no_available_favorite_folder))
                     return@launch
                 }
-                val folderId = defaultFolder.id.toString()
-                val result = if (isFavorited) {
-                    favoriteRepository.removeFavorite(aid, folderId)
-                } else {
-                    favoriteRepository.addFavorite(aid, folderId)
+                // 取消收藏必须删视频真实所在的夹（fav_state==1），不能固定删默认夹
+                val plan = planFavoriteDeal(folders)
+                if (plan.isEmpty) {
+                    toast(context.getString(R.string.dialog_no_available_favorite_folder))
+                    return@launch
                 }
+                val result = favoriteRepository.updateFavorite(
+                    aid,
+                    addMediaIds = plan.addMediaIds,
+                    delMediaIds = plan.delMediaIds
+                )
                 result.onSuccess { response ->
                     if (response.isSuccess) {
-                        isFavorited = !isFavorited
+                        isFavorited = plan.favoritedAfter
                         renderState()
                         toast(
                         if (isFavorited) context.getString(R.string.collection_)
@@ -168,29 +221,7 @@ class PlayerActionDialog(
         }
 
         binding.buttonTriple.setOnClickListener {
-            if (!checkLogin()) return@setOnClickListener
-            scope.launch {
-                runCatching {
-                    videoRepository.tripleAction(aid, safeBvid ?: bvid)
-                }.onSuccess { response ->
-                    if (response.isSuccess) {
-                        isLiked = true
-                        isCoined = true
-                        isFavorited = true
-                        renderState()
-                        if (response.data?.isRisk == true) {
-                            AppToast.show(context, R.string.dialog_triple_success_risk_marked, Toast.LENGTH_LONG)
-                        } else {
-                            toast(context.getString(R.string.triple_action))
-                        }
-                    } else {
-                        handleActionError(response.code, response.message)
-                    }
-                }.onFailure {
-                    AppLog.e("PlayerActionDialog", "tripleAction failed", it)
-                    toast(it.message ?: context.getString(R.string.dialog_action_failed))
-                }
-            }
+            performTripleAction()
         }
 
         binding.buttonWatchLater.setOnClickListener {
@@ -217,6 +248,53 @@ class PlayerActionDialog(
                     AppLog.e("PlayerAction", "watchLater failed", it)
                     toast(it.message ?: context.getString(R.string.dialog_action_failed))
                 }
+            }
+        }
+    }
+
+    private fun performLike() {
+        if (!checkLogin()) return
+        scope.launch {
+            runCatching {
+                videoRepository.like(aid, safeBvid, if (isLiked) 2 else 1)
+            }.onSuccess { response ->
+                if (response.isSuccess) {
+                    isLiked = !isLiked
+                    renderState()
+                    AppToast.show(context,if (isLiked) context.getString(R.string.liked_) else context.getString(R.string.like))
+                } else {
+                    AppLog.w("PlayerAction", "like failed: code=${response.code}, message=${response.message}")
+                    handleActionError(response.code, response.message)
+                }
+            }.onFailure {
+                AppLog.e("PlayerAction", "like failed", it)
+                toast(it.message ?: context.getString(R.string.dialog_action_failed))
+            }
+        }
+    }
+
+    private fun performTripleAction() {
+        if (!checkLogin()) return
+        scope.launch {
+            runCatching {
+                videoRepository.tripleAction(aid, safeBvid ?: bvid)
+            }.onSuccess { response ->
+                if (response.isSuccess) {
+                    isLiked = true
+                    isCoined = true
+                    isFavorited = true
+                    renderState()
+                    if (response.data?.isRisk == true) {
+                        AppToast.show(context, R.string.dialog_triple_success_risk_marked, Toast.LENGTH_LONG)
+                    } else {
+                        toast(context.getString(R.string.triple_action))
+                    }
+                } else {
+                    handleActionError(response.code, response.message)
+                }
+            }.onFailure {
+                AppLog.e("PlayerActionDialog", "tripleAction failed", it)
+                toast(it.message ?: context.getString(R.string.dialog_action_failed))
             }
         }
     }
@@ -298,10 +376,8 @@ class PlayerActionDialog(
         iconView: androidx.appcompat.widget.AppCompatImageView,
         textView: androidx.appcompat.widget.AppCompatTextView
     ) {
-        val color = ContextCompat.getColor(
-            context,
-            if (enabled) R.color.pink else R.color.textColor
-        )
+        val color = if (enabled) ContextCompat.getColor(context, R.color.pink)
+        else resolveThemedTextColor(binding.root.context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
         iconView.imageTintList = android.content.res.ColorStateList.valueOf(color)
         textView.setTextColor(color)
     }
@@ -333,7 +409,8 @@ class PlayerActionDialog(
             return
         }
         scope.launch {
-            favoriteRepository.getFavoriteFolders(currentUserMid)
+            // 必须带 rid 查询，否则 fav_state 全为 0，无法判断视频当前在哪些夹里
+            favoriteRepository.getFavoriteFolders(currentUserMid, rid = aid)
                 .onSuccess { response ->
                     if (!response.isSuccess) {
                         toast(response.errorMessage)
@@ -372,17 +449,23 @@ class PlayerActionDialog(
             val folder = folders.getOrNull(position) ?: return@FavoriteFolderDialogAdapter
             dialog.dismiss()
             scope.launch {
-                val result = if (isFavorited) {
-                    favoriteRepository.removeFavorite(aid, folder.id.toString())
-                } else {
-                    favoriteRepository.addFavorite(aid, folder.id.toString())
+                // 目标夹未收藏 → add 目标夹 + del 其它已收藏夹（换夹，一次请求）
+                val plan = planFavoriteDeal(folders, folder.id)
+                if (plan.isEmpty) {
+                    toast(context.getString(R.string.dialog_no_available_favorite_folder))
+                    return@launch
                 }
+                val result = favoriteRepository.updateFavorite(
+                    aid,
+                    addMediaIds = plan.addMediaIds,
+                    delMediaIds = plan.delMediaIds
+                )
                 result.onSuccess { response ->
                     if (response.isSuccess) {
-                        isFavorited = !isFavorited
+                        isFavorited = plan.favoritedAfter
                         renderState()
                         toast(
-                            if (isFavorited) {
+                            if (plan.addMediaIds != null) {
                                 context.getString(R.string.dialog_favorited_to_format, folder.title)
                             } else {
                                 context.getString(R.string.dialog_unfavorited_from_format, folder.title)
@@ -420,7 +503,7 @@ class PlayerActionDialog(
 
     private fun persistCoinMultiply(value: Int) {
         val normalized = value.coerceAtLeast(1)
-        appSettings.putStringAsync(KEY_GIVE_COIN_NUMBER_SETTINGS, normalized.toString())
+        appSettings.putStringBlocking(KEY_GIVE_COIN_NUMBER_SETTINGS, normalized.toString())
     }
 
     private fun checkLogin(): Boolean {
@@ -442,6 +525,10 @@ class PlayerActionDialog(
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            if (binding.buttonLike.isFocused) {
+                // 长按三连由 buttonLike 的 OnKeyListener 启动（issue#171），这里只吞掉系统默认长按行为
+                return true
+            }
             if (binding.buttonCoin.isFocused) {
                 if (!checkLogin()) {
                     return true
@@ -487,6 +574,11 @@ class PlayerActionDialog(
     }
 
 
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 方向键移动焦点成功时播导航音（公共分发器，super 返回值原样透传）
+        return window.dispatchNavKeyWithSound(event) { super.dispatchKeyEvent(event) }
+    }
 
     private companion object {
         const val KEY_GIVE_COIN_NUMBER_SETTINGS = "give_coin_number"

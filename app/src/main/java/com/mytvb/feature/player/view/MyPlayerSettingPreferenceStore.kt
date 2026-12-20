@@ -25,7 +25,7 @@ internal class MyPlayerSettingPreferenceStore(
         appSettings.getCachedString(MyPlayerSettingView.KEY_DM_DENSITY) ?: DanmakuDensity.DEFAULT.prefValue
 
     fun saveDensityPref(value: String) {
-        appSettings.putStringAsync(MyPlayerSettingView.KEY_DM_DENSITY, value)
+        appSettings.putStringBlocking(MyPlayerSettingView.KEY_DM_DENSITY, value)
     }
 
     fun loadDanmakuState(
@@ -54,7 +54,7 @@ internal class MyPlayerSettingPreferenceStore(
                     }
                 } ?: 40
             ),
-            dmSpeed = appSettings.getCachedString(MyPlayerSettingView.KEY_DM_SPEED)?.toIntOrNull() ?: 4,
+            dmSpeed = appSettings.getCachedString(MyPlayerSettingView.KEY_DM_SPEED)?.toFloatOrNull() ?: 4f,
             dmArea = appSettings.getCachedString(MyPlayerSettingView.KEY_DM_AREA)?.let {
                 when (it) {
                     "1/8" -> DmScreenArea.OneEighth.area

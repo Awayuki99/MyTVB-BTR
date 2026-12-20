@@ -4,8 +4,10 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -13,6 +15,7 @@ import com.mytvb.MyBLBLApplication
 import com.mytvb.R
 import com.mytvb.core.common.log.AppLog
 import com.mytvb.core.common.settings.AppSettingsDataStore
+import com.mytvb.core.ui.focus.dispatchNavKeyWithSound
 import androidx.viewbinding.ViewBinding
 import org.koin.android.ext.android.inject
 
@@ -20,10 +23,20 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
 
     protected lateinit var binding: VB
     private var initialFullscreenModeDeferred = false
+    private var createdOrientation: Int = Configuration.ORIENTATION_UNDEFINED
 
     abstract fun getViewBinding(): VB
 
     protected val appSettings: AppSettingsDataStore by inject()
+
+    /** 是否强制横屏（默认跟随设置「屏幕方向」；特殊页面可覆写为 true）。 */
+    protected open fun shouldForceLandscape(): Boolean = false
+
+    /** 横↔竖屏切换时是否重建 Activity 以重新加载 layout-port/layout（播放器等需无缝切布局的页面覆写为 false）。 */
+    protected open fun recreateOnOrientationChange(): Boolean = true
+
+    /** 竖屏沉浸模式下是否自动给根布局补充顶部挖孔安全区 padding（播放页等全屏视频宿主覆写为 false）。 */
+    protected open fun applyPortraitCutoutInset(): Boolean = true
 
     override fun attachBaseContext(newBase: Context) {
         // 首个 Activity 此刻 Koin 尚未启动，refresh 只能发生在 onCreate，
@@ -34,6 +47,17 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         (application as? MyBLBLApplication)?.ensureUiRuntimeReady("${this::class.java.simpleName}.onCreate")
+        // 设置缓存必须就绪后再读：ensureUiRuntimeReady 只启动**异步**读盘，而紧接着的
+        // UiTextScale/UiScale/UiCardSize/applyTheme 全走 getCachedXxx——cache miss 时
+        // 会静默返回默认值（主题默认 1=黑色），于是冷启动首个页面用错主题、字体档位，
+        // 等异步读盘完成后打开的页面才正常（issue#144 验收实测：同一进程主页黑、
+        // 随后打开的设置页白，正是读竞态而非写入丢失）。
+        // initCacheBlocking 内部若已有异步 job 在跑则 join 它（不重复读盘），
+        // 首次调用只等剩余读盘时间（本机 30~80ms），之后 AtomicBoolean 守卫零成本。
+        appSettings.initCacheBlocking("${this::class.java.simpleName}.onCreate")
+        UiOrientation.refresh(this, appSettings)
+        UiOrientation.apply(this, forceLandscape = shouldForceLandscape())
+        createdOrientation = resources.configuration.orientation
         // 必须在 super.onCreate 之前安装：AppCompat 检测到已有 Factory 会跳过自装
         UiTextScale.refresh(appSettings)
         UiScale.refresh(
@@ -60,6 +84,7 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
         }
         binding = getViewBinding()
         setContentView(binding.root)
+        installPortraitCutoutInsetIfNeeded()
         initView()
         initData()
         initObserver()
@@ -70,7 +95,8 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 栈下旧 Activity 恢复时按当前档位重钉（设置变更后返回时保持全栈一致）
+        // 栈下旧 Activity 恢复时同步屏幕方向偏好与密度档位（设置变更后返回时保持全栈一致）
+        UiOrientation.apply(this, forceLandscape = shouldForceLandscape())
         UiScale.apply(resources, "onResume")
         if (!initialFullscreenModeDeferred) {
             applyFullscreenMode()
@@ -81,11 +107,41 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
      * 声明 configChanges 的 Activity 在系统配置变化（系统栏显隐、方向/窗口尺寸切换）时
      * 不重建，但系统会用真实显示指标重置 DisplayMetrics，把钉住的 density 抹掉；
      * 在回调末尾补钉，否则此后新 inflate 的页面（如设置页）会整体放大数倍。
+     * 若发生横↔竖屏跨越（非 180° 正反横屏翻转）且当前页允许重建，则 recreate 以切换 layout-port/layout。
      */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         UiScale.apply(resources, "config")
         application.resources?.let { UiScale.apply(it, "config/appRes") }
+        if (recreateOnOrientationChange() &&
+            newConfig.orientation != Configuration.ORIENTATION_UNDEFINED &&
+            createdOrientation != Configuration.ORIENTATION_UNDEFINED &&
+            newConfig.orientation != createdOrientation
+        ) {
+            createdOrientation = newConfig.orientation
+            recreate()
+        }
+    }
+
+    private fun installPortraitCutoutInsetIfNeeded() {
+        if (!applyPortraitCutoutInset()) return
+        val root = binding.root
+        val baseLeft = root.paddingLeft
+        val baseTop = root.paddingTop
+        val baseRight = root.paddingRight
+        val baseBottom = root.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val topExtra = if (UiOrientation.isPortraitScreen(resources) && isFullscreenEnabled()) {
+                insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.displayCutout()).top
+            } else {
+                0
+            }
+            if (v.paddingTop != baseTop + topExtra) {
+                v.setPadding(baseLeft, baseTop + topExtra, baseRight, baseBottom)
+            }
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -113,6 +169,11 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
     open fun initData() {}
     open fun initObserver() {}
     protected open fun deferInitialFullscreenMode(): Boolean = false
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 方向键移动焦点成功时播放导航音,逻辑在公共分发器 FocusNavSound.dispatchNavKeyWithSound
+        return window.dispatchNavKeyWithSound(event) { super.dispatchKeyEvent(event) }
+    }
 
     open fun applyTheme() {
         val themeIndex = appSettings.getCachedInt("theme", 1)

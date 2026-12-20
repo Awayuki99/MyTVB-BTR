@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
     android:background="@drawable/dialog_background"
+    android:clipToOutline="true"
     android:clickable="true"
     android:focusable="true"
     android:descendantFocusability="afterDescendants"
@@ -20,7 +21,7 @@
     <androidx.appcompat.widget.AppCompatTextView
         android:textSize="@dimen/px30"
         android:textStyle="bold"
-        android:textColor="@color/textColor"
+        android:textColor="?android:attr/textColorPrimary"
         android:id="@+id/text_name"
         android:focusable="false"
         android:clickable="false"
@@ -36,7 +37,7 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:id="@+id/button_follow"
-        android:background="@drawable/bg_owner_dialog_outline_button"
+        android:background="@drawable/bg_hongguo_btn_detail"
         android:paddingLeft="@dimen/px30"
         android:paddingTop="@dimen/px15"
         android:paddingRight="@dimen/px30"
@@ -57,10 +58,10 @@
             android:layout_width="@dimen/px35"
             android:layout_height="@dimen/px35"
             app:srcCompat="@drawable/ic_plus"
-            app:tint="@color/white"/>
+            app:tint="?android:attr/textColorPrimary"/>
         <androidx.appcompat.widget.AppCompatTextView
             android:textSize="@dimen/px30"
-            android:textColor="@color/white"
+            android:textColor="?android:attr/textColorPrimary"
             android:id="@+id/text_follow"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -94,7 +95,7 @@
         app:tabSelectedTextAppearance="@style/OwnerDetailTabText"/>
     <androidx.appcompat.widget.LinearLayoutCompat
         android:id="@+id/buttonOrder"
-        android:background="@drawable/bg_owner_dialog_outline_button"
+        android:background="@drawable/bg_hongguo_btn_detail"
         android:paddingLeft="@dimen/px14"
         android:paddingRight="@dimen/px14"
         android:focusable="true"
@@ -111,10 +112,10 @@
             android:layout_width="@dimen/px32"
             android:layout_height="@dimen/px32"
             app:srcCompat="@drawable/ic_order"
-            app:tint="@color/white"/>
+            app:tint="?android:attr/textColorPrimary"/>
         <androidx.appcompat.widget.AppCompatTextView
             android:textSize="@dimen/px28"
-            android:textColor="@color/white"
+            android:textColor="?android:attr/textColorPrimary"
             android:id="@+id/textOrder"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -126,7 +127,7 @@
             android:layout_height="@dimen/px20"
             android:layout_marginStart="@dimen/px6"
             app:srcCompat="@drawable/arrow_down"
-            app:tint="@color/white"/>
+            app:tint="?android:attr/textColorPrimary"/>
     </androidx.appcompat.widget.LinearLayoutCompat>
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/recyclerView"

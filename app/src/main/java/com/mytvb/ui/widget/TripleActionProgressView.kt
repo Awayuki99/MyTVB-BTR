@@ -1,5 +1,7 @@
 package com.mytvb.ui.widget
 
+import com.mytvb.core.ui.video.resolveThemedTextColor
+
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -19,7 +21,7 @@ class TripleActionProgressView @JvmOverloads constructor(
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = context.resources.getDimension(R.dimen.px6)
-        color = ContextCompat.getColor(context, R.color.colorAccent)
+        color = resolveThemedTextColor(context, androidx.appcompat.R.attr.colorAccent, 0xFFBB86FC.toInt())
         strokeCap = Paint.Cap.ROUND
     }
 
@@ -32,6 +34,12 @@ class TripleActionProgressView @JvmOverloads constructor(
     private var reverseAnimator: ValueAnimator? = null
 
     var onComplete: (() -> Unit)? = null
+
+    /** 圈数：详情页覆盖三按钮画 3 圈；弹窗也是 3 圈（issue#171） */
+    var ringCount = 3
+
+    /** 圈心水平分布：false=详情页固定 px80+gap 间距；true=按视图宽度均分（弹窗套三图标） */
+    var ringSpread = false
 
     fun start() {
         cancel()
@@ -94,8 +102,9 @@ class TripleActionProgressView @JvmOverloads constructor(
         val cy = height / 2f
         val radius = (buttonSize / 2f) - paint.strokeWidth
 
-        for (i in 0..2) {
-            val cx = i * (buttonSize + gap) + buttonSize / 2f
+        for (i in 0 until ringCount) {
+            val cx = if (ringSpread) (i + 0.5f) * width / ringCount
+                     else i * (buttonSize + gap) + buttonSize / 2f
             oval.set(cx - radius, cy - radius, cx + radius, cy + radius)
             canvas.drawArc(oval, -90f, sweepAngle, false, paint)
         }

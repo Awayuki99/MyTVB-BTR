@@ -20,7 +20,10 @@ import com.mytvb.event.AppEventHub
 import com.mytvb.model.user.CheckRelationModel
 import com.mytvb.model.user.UserSpaceInfo
 import com.mytvb.model.video.VideoModel
+import com.mytvb.model.video.DynamicVideoClassifier
+import com.mytvb.model.video.toVideoModel
 import com.mytvb.network.session.NetworkSessionGateway
+import com.mytvb.network.userHttpMessage
 import com.mytvb.repository.UserRepository
 import com.mytvb.ui.adapter.UserSpaceHeaderAdapter
 import com.mytvb.ui.adapter.VideoAdapter
@@ -70,6 +73,9 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
         // 客户端拉全排序（合集/系列最多播放）的翻页上限
         private const val MAX_SEARCH_PAGES = 10
 
+        // 动态视频 tab 单次加载最多翻的原始动态页数（issue#151，v1/feed/space 一页 12 条）
+        private const val MAX_RAW_PAGES_PER_FETCH = 4
+
         // B 站把直播回放投稿归为 UP 主名下自动生成的系列，名字模板"{UP名}的直播回放"
         private const val LIVE_REPLAY_SERIES_KEYWORD = "直播回放"
 
@@ -98,8 +104,8 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
     private var tvFocusController: TvListFocusController? = null
     private var swipeRefreshLayout: androidx.swiperefreshlayout.widget.SwipeRefreshLayout? = null
 
-    /** 列表 tab 类型：投稿视频 / 系列（直播回放同此）/ 合集 —— 与弹窗（OwnerDetailDialog）同款 */
-    private enum class TabKind { VIDEO, SERIES, SEASON }
+    /** 列表 tab 类型：投稿视频 / 动态视频 / 系列（直播回放同此）/ 合集 —— 与弹窗（OwnerDetailDialog）同款 */
+    private enum class TabKind { VIDEO, DYNAMIC_VIDEO, SERIES, SEASON }
 
     /**
      * 全局排序（弹窗同款四项）：
@@ -127,6 +133,8 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
         var loadedFirstPage: Boolean = false
         // 投稿 tab「最早发布」倒翻模式缓存的总投稿数
         var totalCount: Int = 0
+        // 动态视频 tab（issue#151/#172）的 v1/feed/space 翻页游标（数字字符串；空串即到头）
+        var dynamicOffset: String? = null
     }
 
     private val tabStates = mutableListOf<TabState>()
@@ -140,7 +148,8 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
     private fun activeState(): TabState = tabStates.getOrNull(currentIndex) ?: videoTabState
 
     private fun needsClientSideSort(state: TabState): Boolean =
-        state.kind != TabKind.VIDEO && order == OwnerListOrder.MOST_VIEWED
+        state.kind != TabKind.VIDEO && state.kind != TabKind.DYNAMIC_VIDEO &&
+            order == OwnerListOrder.MOST_VIEWED
 
     private fun oldestMode(state: TabState): Boolean =
         state.kind == TabKind.VIDEO && order == OwnerListOrder.OLDEST
@@ -304,7 +313,8 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
 
     override fun initData() {
         tabStates.add(TabState(TabKind.VIDEO, getString(R.string.video)))
-        headerAdapter.submitTabs(listOf(videoTabState.title))
+        tabStates.add(TabState(TabKind.DYNAMIC_VIDEO, getString(R.string.dynamic_video)))
+        headerAdapter.submitTabs(listOf(videoTabState.title, tabStates[1].title))
         loadUserInfo()
         loadUserStat()
         loadTabPage(videoTabState)
@@ -313,17 +323,20 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
     }
 
     /**
-     * 探测 UP 主的系列与合集（x/polymer/web-space/home/seasons_series），
+     * 探测 UP 主的系列与合集（x/polymer/web-space/seasons_series_list，跨页聚合取全），
      * 每个系列/合集各建一个 tab：直播回放自动系列排最前，其后系列与合集（弹窗同款）。
      */
     private fun loadCollectionTabs() {
         if (mid == 0L) return
         lifecycleScope.launch {
-            userRepository.getSeasonsSeriesList(mid)
-                .onSuccess { response ->
-                    val data = response.data ?: return@onSuccess
-                    val seriesList = data.series.orEmpty()
-                    val seasonsList = data.seasons.orEmpty()
+            userRepository.getSeasonsSeriesAll(mid)
+                .onSuccess { bundle ->
+                    val seriesList = bundle.series
+                    val seasonsList = bundle.seasons
+                    AppLog.i(
+                        "UserSpace",
+                        "collections: total=${bundle.totalCount} seasons=${seasonsList.size} series=${seriesList.size}"
+                    )
                     val replay = seriesList.firstOrNull {
                         it.seriesId > 0 && it.name.contains(LIVE_REPLAY_SERIES_KEYWORD)
                     }
@@ -376,6 +389,10 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
     /** 空 tab 提示：当前 tab 首屏加载完成且无内容时显示（加载中/失败/客户端排序拉全中/有内容都隐藏）。 */
     private fun updateEmptyState() {
         val state = activeState()
+        // 动态视频 tab 用专属文案（「暂无内容」在该语境下会让人分不清是没视频还是加载失败）
+        binding.tvEmpty.setText(
+            if (state.kind == TabKind.DYNAMIC_VIDEO) R.string.no_dynamic_video else R.string.empty
+        )
         binding.tvEmpty.visibility = if (
             state.loadedFirstPage && state.items.isEmpty() &&
             !(needsClientSideSort(state) && state.hasMore)
@@ -425,7 +442,7 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
                 }
             } catch (e: Exception) {
                 binding.progressBar.visibility = View.GONE
-                AppToast.show(requireContext(), getString(R.string.load_failed_format, e.message))
+                AppToast.show(requireContext(), getString(R.string.load_failed_format, e.userHttpMessage(requireContext())))
             }
         }
     }
@@ -467,6 +484,37 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
                     TabPage(data?.archives.orEmpty(), data?.hasMore ?: false, data?.totalCount ?: 0)
                 }
             }
+            TabKind.DYNAMIC_VIDEO -> {
+                // 动态视频稀疏（动态流里图文/转发/普通投稿占绝大多数）：单次调用内连续翻原始页，
+                // 直接按网页版 v1/feed/space 原生 badge.text="动态视频" 过滤（不再额外拉 arc/list，
+                // 也避免把不在投稿列表的充电专属直播回放误判为动态视频）。
+                var hits: List<VideoModel> = emptyList()
+                var hasMore = true
+                var rawPages = 0
+                while (rawPages < MAX_RAW_PAGES_PER_FETCH) {
+                    val offset = state.dynamicOffset
+                    if (rawPages > 0 && offset.isNullOrBlank()) {
+                        // 游标缺失即到头：不带 offset 的请求会重复下发第一页
+                        hasMore = false
+                        break
+                    }
+                    val data = userRepository.getUpDynamicFeed(mid, offset = offset)
+                        .getOrThrow().data ?: break
+                    rawPages++
+                    val pageHits = data.items
+                        .mapNotNull { it.toVideoModel() }
+                        .filter { DynamicVideoClassifier.isDynamicVideo(it) }
+                    hits = hits + pageHits
+                    hasMore = data.hasMore && data.offset.isNotBlank()
+                    if (hasMore) state.dynamicOffset = data.offset
+                    if (hits.isNotEmpty() || !hasMore) break
+                }
+                AppLog.d(
+                    TAG,
+                    "fetch dynamic-video rawPages=$rawPages hits=${hits.size} hasMore=$hasMore"
+                )
+                TabPage(hits, hasMore)
+            }
             TabKind.SERIES -> {
                 val data = userRepository.getSeriesArchives(
                     mid, seriesId = state.seriesId, page = page, pageSize = 20,
@@ -477,11 +525,18 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
             }
             TabKind.SEASON -> {
                 // seasons_archives_list 的 page 只带 total（无 has_more），按满页判定翻页
-                val data = userRepository.getSeasonArchives(
+                val response = userRepository.getSeasonArchives(
                     mid, seasonId = state.seasonId, page = page, pageSize = 20,
                     sortDesc = order != OwnerListOrder.OLDEST
-                ).getOrThrow().data
+                )
+                val base = response.getOrThrow()
+                val data = base.data
                 val videos = data?.archives.orEmpty()
+                AppLog.d(
+                    "UserSpace",
+                    "fetch season pn=$page seasonId=${state.seasonId} code=${base.code} " +
+                        "total=${data?.totalCount} archives=${videos.size}"
+                )
                 TabPage(videos, videos.size >= 20)
             }
         }
@@ -574,7 +629,8 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
                 isLoading = false
                 state.loading = false
                 rollbackPage(state)
-                AppToast.show(requireContext(), getString(R.string.load_failed_format, e.message))
+                AppLog.w("UserSpace", "tab=${state.title} page=$pageToLoad load failed: ${e.message}")
+                AppToast.show(requireContext(), getString(R.string.load_failed_format, e.userHttpMessage(requireContext())))
                 maybeLoadActiveTabFirstPage()
             }
         }
@@ -630,6 +686,7 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
             s.hasMore = true
             s.loadedFirstPage = false
             s.totalCount = 0
+            s.dynamicOffset = null
         }
         // 清空旧列表：倒翻首批页码非 1，首批判定依赖列表已清空（否则末页数据被追加到旧列表尾部）
         videoAdapter.setData(emptyList())
@@ -711,7 +768,7 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
             backgroundRes = if (following) {
                 R.drawable.bg_follow_space_btn_followed
             } else {
-                R.drawable.bg_follow_space_btn
+                R.drawable.bg_hongguo_btn_detail
             },
             iconRes = if (following) R.drawable.ic_check else R.drawable.ic_plus,
             dimmed = following
@@ -731,6 +788,8 @@ class UserSpaceFragment : BaseFragment<FragmentUserSpaceBinding>(), com.mytvb.ui
                     renderFollowButton()
                     loadRelationState()
                     loadUserStat()
+                    appEventHub.dispatch(AppEventHub.Event.UserRelationChanged(mid, followed = action == 1))
+                    AppLog.i(TAG, "doFollow success action=$action dispatch UserRelationChanged mid=$mid")
                     AppToast.show(requireContext(),if (action == 1) getString(R.string.toast_follow_success)
                         else getString(R.string.toast_cancel_follow_success))
                 } else {

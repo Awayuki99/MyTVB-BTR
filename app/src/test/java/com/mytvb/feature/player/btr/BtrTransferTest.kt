@@ -87,6 +87,31 @@ class BtrTransferTest {
         } finally { source.close() }
     }
 
+    @Test fun scheduledRangeKeepsItsHostAndLeavesRotationForOrdinaryRequests() {
+        val first = Uri.parse("https://first.example/media")
+        val second = Uri.parse("https://second.example/media")
+        val routes = com.mytvb.feature.player.VideoPlayerCdnFailoverState(listOf(first, second))
+        val opened = mutableListOf<DataSpec>()
+        val source = com.mytvb.feature.player.VideoPlayerCdnFailoverDataSourceFactory(
+            DataSource.Factory { FakeSource(true, opened) }, routes
+        ).createDataSource()
+        val request = DataSpec.Builder().setUri(second).setLength(32).setFlags(BTR_ROUTE_FLAG).build()
+        routes.requestRotate()
+        try {
+            source.open(request)
+            assertEquals(8, source.read(ByteArray(8), 0, 8))
+            assertEquals(listOf(second), opened.map { it.uri })
+            assertEquals(second.toString(), routes.currentHostUrl())
+            assertEquals(listOf(first.toString()), routes.candidateUrlsExcludingCurrentHost())
+            assertTrue(routes.hasOpened())
+            assertTrue(routes.isRotatePending())
+            source.close()
+            source.open(request.buildUpon().setFlags(0).build())
+            assertEquals(first, opened.last().uri)
+            assertFalse(routes.isRotatePending())
+        } finally { source.close() }
+    }
+
     @Test fun cacheReadsAreNotCountedAsCdnTraffic() {
         val source = FakeSource(false)
         source.addTransferListener(BtrDiagnosticTransferListener())

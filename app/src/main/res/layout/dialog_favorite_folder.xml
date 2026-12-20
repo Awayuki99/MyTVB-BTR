@@ -5,6 +5,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/dialog_background"
+    android:clipToOutline="true"
     android:clickable="true"
     android:focusable="true">
 
@@ -16,7 +17,7 @@
         android:layout_marginTop="@dimen/px35"
         android:layout_marginEnd="@dimen/px40"
         android:paddingBottom="@dimen/px20"
-        android:textColor="@color/textColor"
+        android:textColor="?android:attr/textColorPrimary"
         android:textSize="@dimen/px35"
         android:textStyle="bold"
         app:layout_constraintEnd_toEndOf="parent"

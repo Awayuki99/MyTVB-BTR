@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.View
 import com.mytvb.core.common.log.AppLog
 import com.mytvb.feature.player.danmaku.common.BiliDanmakuStyle
@@ -46,6 +47,7 @@ class DanmakuView @JvmOverloads constructor(
     // 两类探针把"颤动"二分为渲染拥塞 vs 时钟跳变；日志关闭时零开销。
     private var perfFrameLastAtUpMs: Long = 0L
     private var perfFrameLastSmoothMs: Long = 0L
+    private var perfFrameLastVsyncMs: Long = 0L
     private var perfFrameGapCount: Int = 0
     private var perfFrameGapMaxMs: Long = 0L
     private var perfSmoothJitCount: Int = 0
@@ -73,6 +75,25 @@ class DanmakuView @JvmOverloads constructor(
     private var perfLogPosted: Boolean = false
     private var perfLastFrameUpdates: Long = 0L
     private var perfLastIdleCycles: Long = 0L
+
+    // ===== 自适应渲染帧率（低端设备自动降半频 30fps）=====
+    // 实测依据（华为智慧屏 S6，4核1.5GHz）：开弹幕时"每帧 traversal"固定成本 15~30ms
+    // 超出 60fps 帧预算，UI 掉到 40fps 上下、弹幕一顿一顿；关弹幕后 UI 立即恢复零慢帧
+    // （对照实验 MainThreadJank 3.3条/s → 0.06条/s）。对这类设备把弹幕重绘降到 30fps：
+    // traversal 次数减半、每次 33ms 预算充裕；慢速滚动弹幕 30fps 与 60fps 肉眼无差
+    // （B 站 web 端弹幕本就是 30fps 渲染）。只降 invalidate 频率，坐标仍逐帧现算不失真。
+    // 判定：连续 3 个 3s 窗口实际 fps<45 且绘制持续在发生（≥20fps，排除暂停/空闲）→ 降；
+    // 半频下连续 10 个窗口 fps≥26 → 升回 60 并冷却 120s（防边界震荡）。独立于日志开关。
+    @Volatile private var adaptiveHalfFps = false
+    private var adaptiveLastAdmitUpMs = 0L
+    private var adaptiveFrames = 0
+    private var adaptiveWindowStartMs = 0L
+    private var adaptiveFirstDrawMs = 0L
+    private var adaptiveSlowWindows = 0
+    private var adaptiveGoodWindows = 0
+    private var adaptiveNoEnterBeforeMs = 0L
+    private var adaptiveUpFailCount = 0
+    private var adaptiveReturnedOnce = false
     private var perfLastIdleWakes: Long = 0L
     private var perfLastIdleResumes: Long = 0L
     private val perfLogRunnable =
@@ -211,6 +232,16 @@ class DanmakuView @JvmOverloads constructor(
         invalidate()
     }
 
+    /**
+     * 换视频（bvid/cid 变化）或换直播间时清空位图缓存（共享表 + 位图池），主线程调用。
+     * [reason] 进入清空诊断日志（bitmap cache CLEARED reason=...）。调用前引擎应已收到
+     * setDanmakus(emptyList) 移除在屏弹幕（直播路径允许在屏弹幕自然退场）；仍被
+     * item/快照持有的位图由引用计数保证不回收。同视频分段加载不得调用。
+     */
+    fun clearBitmapCache(reason: String) {
+        player.clearBitmapCache(reason)
+    }
+
     fun appendDanmakus(list: List<Danmaku>, maxItems: Int = 0, alreadySorted: Boolean = false) {
         if (list.isEmpty()) return
         player.appendDanmakus(list, maxItems = maxItems, alreadySorted = alreadySorted)
@@ -255,6 +286,16 @@ class DanmakuView @JvmOverloads constructor(
         AppLog.i(DIAG_TAG, "view ATTACH ${width}x${height}")
         // 表情词典预热（磁盘 + 网络，24h 刷新一次；异步无阻塞）。
         DanmakuEmoteRepository.warmup(context)
+        // 新的播放会话：自适应降频状态归零（锁定的半频、失败计数、冷却期全部重置）
+        adaptiveHalfFps = false
+        adaptiveFrames = 0
+        adaptiveWindowStartMs = 0L
+        adaptiveFirstDrawMs = 0L
+        adaptiveSlowWindows = 0
+        adaptiveGoodWindows = 0
+        adaptiveNoEnterBeforeMs = 0L
+        adaptiveUpFailCount = 0
+        adaptiveReturnedOnce = false
         updateViewportIfNeeded()
         startPerfLoggingIfNeeded()
     }
@@ -263,6 +304,8 @@ class DanmakuView @JvmOverloads constructor(
         super.onDetachedFromWindow()
         // detach 后引擎被永久 release；若之后同实例重新 attach 而弹幕不再显示，此日志即为现场。
         AppLog.w(DIAG_TAG, "view DETACH ${width}x${height} → player.release() (irreversible)")
+        Choreographer.getInstance().removeFrameCallback(nextFrameCallback)
+        pendingFrameTimeNanos = 0L
         stopPerfLogging()
         player.release()
         debugStats.reset()
@@ -277,6 +320,16 @@ class DanmakuView @JvmOverloads constructor(
         super.onDraw(canvas)
 
         perfFramesSinceLog++
+        adaptiveFrames++
+        val nowUpMs = SystemClock.uptimeMillis()
+        if (adaptiveFirstDrawMs == 0L) adaptiveFirstDrawMs = nowUpMs
+        if (adaptiveWindowStartMs == 0L) adaptiveWindowStartMs = nowUpMs
+        val adaptiveDeltaMs = nowUpMs - adaptiveWindowStartMs
+        if (adaptiveDeltaMs >= 3000L) {
+            evaluateAdaptiveFpsWindow(adaptiveFrames, adaptiveDeltaMs, nowUpMs)
+            adaptiveFrames = 0
+            adaptiveWindowStartMs = nowUpMs
+        }
         val sampleDraw = perfDrawSampleRequested.getAndSet(false)
         val measureDraw = debugEnabled || sampleDraw || AppLog.isEnabled
         val drawStartedAtNs = if (measureDraw) System.nanoTime() else 0L
@@ -342,6 +395,7 @@ class DanmakuView @JvmOverloads constructor(
                 ?.takeIf { it.isFinite() && it > 0f }
                 ?: 1f
 
+        val frameTimeNanos = takeFrameTimeNanos()
         player.draw(
             canvas = canvas,
             rawPositionMs = rawPos,
@@ -349,9 +403,10 @@ class DanmakuView @JvmOverloads constructor(
             playWhenReady = playWhenReady,
             playbackSpeed = speed,
             config = cfg,
+            frameTimeNanos = frameTimeNanos,
         )
         if (AppLog.isEnabled) {
-            recordFrameJitterProbe(isPlaying = isPlaying)
+            recordFrameJitterProbe(isPlaying = isPlaying, frameTimeNanos = frameTimeNanos)
         }
         finishDrawSample()
     }
@@ -359,21 +414,30 @@ class DanmakuView @JvmOverloads constructor(
     /**
      * 帧级颤动探针（主线程 onDraw 末尾调用，仅在日志开启时工作）：
      * 对比"相邻两次绘制的真实间隔"与"平滑时钟的实际步进"。
-     * gap≥25ms 记一次单帧拥塞；|smoothDelta − frameDt|≥8ms 记一次时钟跳变。
+     * gap≥25ms 记一次单帧拥塞；|smoothDelta − 帧时间戳间隔|≥8ms 记一次时钟跳变。
+     *
+     * 跳变的基准是相邻显示帧时间戳的间隔，不是绘制间隔：位置按显示帧时间戳推进，
+     * 拥塞帧里"画得晚但只走一帧"是预期行为，拿绘制间隔当基准会把每次掉帧都记成跳变。
+     * 本帧没有显示帧时间戳（非自续帧触发的绘制）时不统计跳变，只更新基准。
      */
-    private fun recordFrameJitterProbe(isPlaying: Boolean) {
+    private fun recordFrameJitterProbe(isPlaying: Boolean, frameTimeNanos: Long) {
         val nowUpMs = SystemClock.uptimeMillis()
         val smoothNowMs = player.currentDanmakuPositionMs()
+        val vsyncNowMs = if (frameTimeNanos > 0L) frameTimeNanos / 1_000_000L else 0L
         val lastAt = perfFrameLastAtUpMs
         if (lastAt != 0L && isPlaying) {
             val frameDtMs = nowUpMs - lastAt
             if (frameDtMs > perfFrameGapMaxMs) perfFrameGapMaxMs = frameDtMs
             if (frameDtMs >= 25L) perfFrameGapCount++
-            val smoothDtMs = smoothNowMs - perfFrameLastSmoothMs
-            if (kotlin.math.abs(smoothDtMs - frameDtMs) >= 8L) perfSmoothJitCount++
+            if (vsyncNowMs != 0L && perfFrameLastVsyncMs != 0L) {
+                val smoothDtMs = smoothNowMs - perfFrameLastSmoothMs
+                val vsyncDtMs = vsyncNowMs - perfFrameLastVsyncMs
+                if (kotlin.math.abs(smoothDtMs - vsyncDtMs) >= 8L) perfSmoothJitCount++
+            }
         }
         perfFrameLastAtUpMs = nowUpMs
         perfFrameLastSmoothMs = smoothNowMs
+        perfFrameLastVsyncMs = vsyncNowMs
     }
 
     private fun startPerfLoggingIfNeeded() {
@@ -472,6 +536,11 @@ class DanmakuView @JvmOverloads constructor(
                 append(" q=").append(p.cacheQueueDepth)
                 append(" pool=").append(String.format(Locale.US, "%.1f", poolMb)).append('/').append(String.format(Locale.US, "%.0f", poolMaxMb)).append("MB")
                 append(" bitmap=").append(String.format(Locale.US, "%.1f", bitmapMb)).append('/').append(String.format(Locale.US, "%.0f", bitmapMaxMb)).append("MB#").append(p.bitmapCount)
+                // 池命中诊断（自引擎创建累计）：新建/复用/入池/回收。
+                // reused 增长=逐出位图成功归池并被新弹幕复用；putToPool 持续 > reused
+                // 增长且 pool≈0 = 进池即被腾挪回收（池上限或预算压力过大）。
+                append(" bmpStat=").append(p.bitmapCreated).append('/').append(p.bitmapReused)
+                    .append('/').append(p.bitmapPutToPool).append('/').append(p.bitmapRecycled)
                 append(" actMs=").append(String.format(Locale.US, "%.2f", sample.actMs))
                 append(" age=").append(actAgeMs).append("ms")
                 append(" drawMs=").append(String.format(Locale.US, "%.2f", perfLastDrawMs))
@@ -486,6 +555,7 @@ class DanmakuView @JvmOverloads constructor(
                 append(" gap25=").append(perfFrameGapCount)
                 append('/').append(perfFrameGapMaxMs).append("ms")
                 append(" jit=").append(perfSmoothJitCount)
+                append(" half=").append(if (adaptiveHalfFps) 1 else 0)
                 append(" rate=").append(String.format(Locale.US, "%.3f", player.currentTimerRate()))
             },
         )
@@ -500,9 +570,114 @@ class DanmakuView @JvmOverloads constructor(
         perfFrameGapCount = 0
         perfFrameGapMaxMs = 0L
         perfSmoothJitCount = 0
+        perfFrameLastVsyncMs = 0L
+    }
+
+    /** 自适应帧率评估（主线程，onDraw 驱动每 3s 一窗）。规则见字段注释。 */
+    private fun evaluateAdaptiveFpsWindow(frames: Int, deltaMs: Long, nowUpMs: Long) {
+        // 降频逻辑已屏蔽：评估短路，adaptiveHalfFps 恒 false，
+        // invalidateDanmakuAreaOnAnimation 的时间闸门随之永不生效（恒 60fps）。
+        if (!ADAPTIVE_HALF_FPS_ENABLED) return
+        val fps = if (deltaMs > 0L) frames * 1000f / deltaMs.toFloat() else 0f
+        if (!adaptiveHalfFps) {
+            if (nowUpMs < adaptiveNoEnterBeforeMs) return
+            // 跳过起播期（弹幕缓存重建、draw miss 多，fps 天然偏低，12s 内不评估）
+            if (adaptiveFirstDrawMs == 0L || nowUpMs - adaptiveFirstDrawMs < 12_000L) return
+            // 窗口有效 = 绘制持续在发生（≥20fps）：排除暂停/空闲（引擎停转 frames≈0）的误判
+            // 触发线 50 而非 45：抖动的 45~50fps（帧间隔 16~33ms 忽长忽短）对匀速滚动弹幕的
+            // 观感差于稳定 30fps（4K 场景实测 48fps/janky71% 时弹幕忽快忽慢）；52~58 的
+            // 高帧率设备不受影响
+            if (frames >= 60 && fps < 50f) {
+                adaptiveSlowWindows++
+                if (adaptiveSlowWindows >= 3) {
+                    // 若 60fps 是试探升回后再次不达标：累计失败；两次即证明该设备跑不动 60fps，
+                    // 本次 view 生命周期内锁定半频，不再周期性试探（每次试探的 9 秒都是肉眼可见卡顿）
+                    if (adaptiveReturnedOnce) {
+                        adaptiveReturnedOnce = false
+                        adaptiveUpFailCount++
+                        if (adaptiveUpFailCount >= 2) {
+                            adaptiveNoEnterBeforeMs = Long.MAX_VALUE
+                            AppLog.w("BlblDmDiag", "adaptive_half_fps LOCKED 升回试探${adaptiveUpFailCount}次失败 → 本会话保持30fps")
+                        }
+                    }
+                    adaptiveHalfFps = true
+                    adaptiveGoodWindows = 0
+                    // 降帧 = 设备实测跑不动 60fps：一次性引导用户可关闭「视频本地缓存」换流畅
+                    com.mytvb.feature.player.cache.PlayerMediaCache.maybeHintDisableCacheWrite(context)
+                    AppLog.w(
+                        "BlblDmDiag",
+                        "adaptive_half_fps ON fps=${String.format(Locale.US, "%.1f", fps)} " +
+                            "frames=$frames/${deltaMs}ms 连续${adaptiveSlowWindows}窗<50 → 弹幕重绘降30fps",
+                    )
+                }
+            } else {
+                adaptiveSlowWindows = 0
+            }
+        } else {
+            // 半频下 fps 应≈30；仍<26 说明设备更弱，维持半频（总比 60fps 好）
+            if (fps >= 26f) {
+                adaptiveGoodWindows++
+                if (adaptiveGoodWindows >= 20) {
+                    adaptiveHalfFps = false
+                    adaptiveReturnedOnce = true
+                    adaptiveSlowWindows = 0
+                    adaptiveNoEnterBeforeMs = nowUpMs + 120_000L
+                    AppLog.w(
+                        "BlblDmDiag",
+                        "adaptive_half_fps OFF probe fps=${String.format(Locale.US, "%.1f", fps)} " +
+                            "连续${adaptiveGoodWindows}窗稳定 → 试探回升60fps，冷却120s",
+                    )
+                }
+            } else {
+                adaptiveGoodWindows = 0
+            }
+        }
+    }
+
+    /**
+     * 本帧的显示帧时间戳：主线程自续帧回调写入，onDraw 取走一次即清零。
+     *
+     * 弹幕位置按它推进，而不是按 onDraw 执行时刻的当前时间。当前时间会把"这一帧
+     * 花了多久才开始画"算进位移：帧率不稳的设备上相邻两次绘制的间隔忽大忽小，
+     * 弹幕就跟着忽快忽慢，看上去就是一顿一顿。显示帧时间戳只取决于这是第几个
+     * 显示帧，这一帧画得慢也只走一帧的位移，掉帧时表现为少一帧而不是变速。
+     * BT 的弹幕 View 即是此做法（IB.doFrame 用 frameTimeNanos 推进内部时钟）。
+     */
+    private var pendingFrameTimeNanos: Long = 0L
+
+    private val nextFrameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        pendingFrameTimeNanos = frameTimeNanos
+        invalidateDanmakuAreaOnAnimation()
+    }
+
+    /**
+     * 主线程自续帧：在下一个显示帧的动画阶段登记该帧的时间戳并请求重绘。
+     * 动画阶段先于同帧的界面遍历，所以登记的时间戳正是本次重绘所用显示帧的。
+     * 只能在主线程调用。
+     */
+    internal fun scheduleDanmakuFrame() {
+        val choreographer = Choreographer.getInstance()
+        choreographer.removeFrameCallback(nextFrameCallback)
+        choreographer.postFrameCallback(nextFrameCallback)
+    }
+
+    /** 取走本帧的显示帧时间戳（没有则返回 0，调用方退回当前时间）。 */
+    private fun takeFrameTimeNanos(): Long {
+        val value = pendingFrameTimeNanos
+        pendingFrameTimeNanos = 0L
+        return value
     }
 
     internal fun invalidateDanmakuAreaOnAnimation() {
+        // 半频模式：时间闸门放行（距上次放行 ≥22ms），期间请求丢弃（traversal 减半；
+        // 坐标 draw 现算，隔帧画到的是最新位置）。不能用调用奇偶计数——本函数被
+        // 主线程（onDraw 自续）与 action 线程（每 vsync 续帧）并发调用，两线程交替
+        // ++ 会让某一侧恒放行，拦截完全失效（S65 实测半频后 fps 仍 38）。
+        if (adaptiveHalfFps) {
+            val nowUp = SystemClock.uptimeMillis()
+            if (nowUp - adaptiveLastAdmitUpMs < 22L) return
+            adaptiveLastAdmitUpMs = nowUp
+        }
         val w = width.coerceAtLeast(0)
         val h = height.coerceAtLeast(0)
         if (w <= 0 || h <= 0) {
@@ -570,7 +745,7 @@ class DanmakuView @JvmOverloads constructor(
                 ),
                 fontBorder = 0
             ),
-            speedLevel = 4,
+            speedLevel = 4f,
             area = 1f,
             laneDensity = DanmakuLaneDensity.Standard,
         )
@@ -646,5 +821,8 @@ class DanmakuView @JvmOverloads constructor(
 
         private const val STOP_WHEN_IDLE_MS = 700L
         private const val PERF_LOG_INTERVAL_MS = 3_000L
+
+        /** 自适应降半频总开关。false=屏蔽降频逻辑（恒 60fps），置 true 可整体恢复。 */
+        private const val ADAPTIVE_HALF_FPS_ENABLED = false
     }
 }

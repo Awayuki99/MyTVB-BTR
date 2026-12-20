@@ -38,16 +38,24 @@ jobs:
       - name: Collect APK
         run: |
           mkdir -p artifacts
-          find app/build/outputs/apk/release -name '*.apk' -exec cp {} artifacts/MyTVB-Speed-Boost-${GITHUB_REF_NAME}.apk \;
+          version=$(jq -er .version version.json)
+          apk="MyTVB-Speed-Boost-v$version.apk"
+          test "$(jq -er .apk version.json)" = "$apk"
+          test "$(jq -er '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)" = "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          cp app/build/outputs/apk/release/app-release.apk "artifacts/$apk"
+          cp version.json artifacts/
       - uses: actions/upload-artifact@v4
         with:
           name: MyTVB-Speed-Boost-${{ github.ref_name }}
-          path: artifacts/*.apk
+          path: artifacts/*
       - name: Attach APK to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*.apk
+          files: artifacts/*
           body_path: RELEASE_NOTES.md
           prerelease: false
           draft: false

@@ -22,14 +22,35 @@
 #define TABLE_ELEMENTS 544
 #define DYNAMIC_TOP_PTR 40512u
 #define TEMP_DOUBLE_PTR 40528u
+/* worker2011 配套常量（generated wasm 即该版 worker 内嵌 wasm 的 wasm2c 产物）。
+ * 语义溯源（worker2011.js 427-430 行）：instantiate 前宿主 getMemory 依次分配
+ * EMTSTACKTOP(1MiB)=5283424 与 eb(embind 区,721256B)=6332000，随后堆顶对齐到
+ * 7053264；a=tempDoublePtr(40528)、b=DYNAMICTOP_PTR(40512) 为静态值。旧版
+ * 移植缺的是 37KB 真 data 段的加载（新版 wasm2c instantiate 自动 LOAD_DATA
+ * 到 __memory_base=1024 起），2026-11-22 换生成物后补齐。 */
 #define EMT_STACK_TOP 5283424u
 #define EMBIND_STORAGE 6332000u
 #define DYNAMIC_TOP_AFTER_SHELL_ALLOCATIONS 7053264u
 #define MEMORY_EXTEND 2048u
-/* The wasm VOD output function uses the allocation tail as transform scratch.
- * Valid CCTV slices can require close to 2 MiB even when the NAL itself is only
- * a few KiB. A 2 KiB tail causes deterministic wasm bounds traps after startup. */
-#define NAL_MEMORY_EXTEND (2u * 1024u * 1024u)
+/* 每个 NAL 在 wasm 侧的分配 = NAL 数据 + host 字符串 + 尾巴。直播与 VOD 取值不同：
+ * - 直播（jsdecLive 系列）：2MiB。上游 cjs 直播与 VOD 共用 2MiB，其注释原文是
+ *   「输出函数把分配尾巴当 transform scratch，有效 slice 可能需要接近 2MiB；
+ *   2 KiB 尾巴在起播后确定性越界 trap」。61e89c1a 按 VOD 的观测把两者一并收到
+ *   2KiB 后，直播同样出现「特定 NAL 确定性越界 trap → 同段三连 → 回退 WebView」
+ *   （issue#132）；同一分片实测：2KiB trap，换回 2MiB 即成功。
+ * - VOD（jsdecVOD 系列）：2KiB，见下段。 */
+#define NAL_MEMORY_EXTEND_LIVE (2u * 1024u * 1024u)
+/* The wasm VOD output function does NOT use the allocation tail as scratch.
+ * Node-side instrumentation of the reference implementation showed a fixed
+ * 16 MiB heap with the NAL block ending around 7 MiB and no growth — the
+ * transform scratch is the free heap space ABOVE the malloc block (sbrk room),
+ * not bytes inside the allocation. Wasm2c grows memory lazily and only by the
+ * exact malloc amount, so a bigger per-NAL tail actually shrinks the free
+ * space above the block and makes traps MORE likely (65699-byte NAL trapped
+ * with its block ending 38 KiB below the 74.45 MiB ceiling).
+ * Fix: keep the node-identical 2 KiB tail and pre-grow the VOD heap to the
+ * 96 MiB page ceiling once per session so free space always exists. */
+#define NAL_MEMORY_EXTEND_VOD (2u * 1024u)
 /* This must match the video element id used by the current CCTV live player.
  * It is part of the H5E key state, not merely a diagnostic label. */
 #define PLAYER_TAG "h5player_player"
@@ -116,6 +137,11 @@ static __thread u32 g_player_argument;
  * (cctv-h5e-decrypt's GUID flow), 0 = live tag flow. */
 static __thread int g_vod_mode;
 static __thread u32 g_vod_tag_argument;
+/* 最近一次解密失败的原因（trap 阶段/未加密拒收/init 失败点），随失败返回写给
+ * Java 侧读走。__thread：与解密本身同线程写、同线程读（DataSource.open 调用链），
+ * 无竞态；logcat 只在 debug 包可见，release 用户导出的 AppLog 快照拿不到 native
+ * 侧细节（issue#132 二次反馈：三连「解密返回空」无法区分是哪条路径拒收）。 */
+static __thread char g_last_fail_reason[256];
 
 static int decrypt_was_cancelled(void) {
   u32 generation = __sync_add_and_fetch(&g_cancel_generation, 0);
@@ -506,6 +532,10 @@ static int reset_module_state(void) {
   g_vod_tag_argument = 0;
   reset_emval_state();
   memset(g_env.memory.data, 0, g_env.memory.size);
+  /* eb 区（embind 注册态）快照注入先于 instantiate：ctors（La）要在「已注册」
+   * 状态上跑（f50(d+719480) 的静态对象读快照态），顺序反了会在 0 起步的 eb 区
+   * 上构造出坏链表（实测 global-ctors 越界）。宿主的 __embind_register_* 导入
+   * 是 no-op，这里用 node 宿主跑完注册后的 721256B 快照等价替代。 */
   if (EMBIND_STORAGE + sizeof(CCTV_H5E_MEMORY_INIT) > g_env.memory.size) {
     return 0;
   }
@@ -521,6 +551,8 @@ static int reset_module_state(void) {
     }
     *target += EMBIND_STORAGE;
   }
+  /* 堆顶基线：EMT(1MiB@5283424) 与 eb(721256B@6332000) 区一次性划出后的对齐值
+   * （worker2011.js 427-430 的 getMemory 序列），后续分配从这里起。 */
   dynamic_top = (uint32_t*) env_pointer(&g_env, DYNAMIC_TOP_PTR, sizeof(uint32_t));
   if (dynamic_top == NULL) {
     return 0;
@@ -535,7 +567,47 @@ static int reset_module_state(void) {
   return 1;
 }
 
+/* ---- 线程退出兜底释放（2026-11-24）--------------------------------------
+ * 运行时状态全是 __thread，线性内存由 calloc 分配（CMake 里
+ * -DWASM_RT_USE_MMAP=0），VOD 的 begin_session 会一次撑到 MEMORY_MAX_PAGES(96MB)。
+ * Java 侧 releaseThreadContext 只能释放「调用它的那条线程」，而实际跑解密的是
+ * media3 Loader 的加载线程与 CctvLivePrefetcher 的 IO 线程——项目里拿不到它们
+ * 的退出时机，线程一退这块 malloc 内存就永久不可达（每进一次 H5e 频道、每切一次
+ * 台多漏一块）。这里用 pthread key 析构在线程真正退出时自动释放；Java 侧显式
+ * 释放走同一份实现，两条路径幂等。 */
+static pthread_key_t g_thread_ctx_key;
+static pthread_once_t g_thread_ctx_once = PTHREAD_ONCE_INIT;
+static int g_thread_ctx_key_ok;
+
+static void release_thread_context_impl(void);
+
+static void thread_ctx_destructor(void* unused) {
+  (void) unused;
+  release_thread_context_impl();
+}
+
+static void create_thread_ctx_key(void) {
+  /* key 用尽（PTHREAD_KEYS_MAX）时创建会失败；失败就当没有兜底，不能拿
+   * 未初始化的 key 去 getspecific/setspecific。 */
+  g_thread_ctx_key_ok = (pthread_key_create(&g_thread_ctx_key, thread_ctx_destructor) == 0);
+  if (!g_thread_ctx_key_ok) {
+    LOGW("h5e thread ctx key create failed, exit-time release unavailable");
+  }
+}
+
+/** 本线程首次跑解密时登记退出析构（幂等）。 */
+static void ensure_thread_ctx_registered(void) {
+  pthread_once(&g_thread_ctx_once, create_thread_ctx_key);
+  if (!g_thread_ctx_key_ok) {
+    return;
+  }
+  if (pthread_getspecific(g_thread_ctx_key) == NULL) {
+    pthread_setspecific(g_thread_ctx_key, (void*) 1);
+  }
+}
+
 static int ensure_module_ready(void) {
+  ensure_thread_ctx_registered();
   if (!g_runtime_initialized) {
     memset(&g_env, 0, sizeof(g_env));
     wasm_rt_init();
@@ -551,6 +623,9 @@ static int ensure_module_ready(void) {
    * performs its controlled five-segment refresh before calling this helper. */
   if (!g_ready) {
     g_ready = reset_module_state();
+    if (!g_ready) {
+      snprintf(g_last_fail_reason, sizeof(g_last_fail_reason), "module-reset-failed");
+    }
   }
   return g_ready;
 }
@@ -580,8 +655,26 @@ static int begin_session(void) {
   if (g_session_started) {
     return 1;
   }
+  /* 预扩到页上限只给 VOD。VOD 输出函数（jsdecVOD8）把 malloc 块上方的堆自由区
+   * 当 transform scratch（node 参考：heap 恒 16MB、块尾 7MB、块后 ~9MB 自由区
+   * 从不越界）。wasm2c 的惰性 grow 只按 malloc 精确扩，块会贴着内存顶（实测
+   * 65699B NAL 块尾距内存顶仅 38KB 时 trap），会话开始一次撑到页上限后块后
+   * 恒有 ~89MB。
+   * 直播不预扩（2026-11-25，issue#132）：与上游 cjs 一致，直播靠 2MiB 分配尾巴
+   * （见 NAL_MEMORY_EXTEND_LIVE）。fadbe474 曾把预扩扩到直播，但 v2.1.33 实测
+   * （预扩 + 2KiB 尾巴）仍然 trap——块上方的自由区替代不了分配尾巴。预扩的
+   * 代价是实打实的：USE_MMAP=0 下 grow 是 realloc + memset，新增页全部触页
+   * （每线程 96MB RSS），且直播每分片 reset_module_state 还要把这 96MB 再
+   * 清零一遍。 */
+  if (g_vod_mode && g_env.memory.pages < MEMORY_MAX_PAGES) {
+    wasm_rt_grow_memory(&g_env.memory, MEMORY_MAX_PAGES - g_env.memory.pages);
+    LOGI("wasm heap pre-grown to %u pages (%llu bytes)",
+        (unsigned) g_env.memory.pages,
+        (unsigned long long) g_env.memory.size);
+  }
   g_player_argument = allocate_player_argument();
   if (g_player_argument == 0) {
+    snprintf(g_last_fail_reason, sizeof(g_last_fail_reason), "player-tag-alloc-failed");
     return 0;
   }
   if (g_vod_mode) {
@@ -591,6 +684,7 @@ static int begin_session(void) {
     g_vod_tag_argument = allocate_tag_argument(
         VOD_PLAYER_TAG "##1000000##0");
     if (g_vod_tag_argument == 0) {
+      snprintf(g_last_fail_reason, sizeof(g_last_fail_reason), "vod-tag-alloc-failed");
       w2c_cctv__h5e_Ca(&g_module, g_player_argument);
       g_player_argument = 0;
       return 0;
@@ -600,6 +694,8 @@ static int begin_session(void) {
   w2c_cctv__h5e_aa(&g_module, g_player_argument);
   g_wasm_stage = "init-player-fetch";
   if (!complete_pending_fetch()) {
+    snprintf(g_last_fail_reason, sizeof(g_last_fail_reason),
+             "h5player-config-callback-failed");
     g_wasm_stage = "idle";
     return 0;
   }
@@ -690,12 +786,21 @@ static int decrypt_nal(const uint8_t* nal, size_t nal_length,
       return 0;
     }
   }
+  const size_t tail = g_vod_mode ? NAL_MEMORY_EXTEND_VOD : NAL_MEMORY_EXTEND_LIVE;
   g_wasm_stage = "nal-malloc";
   u32 data_address = w2c_cctv__h5e_Da(&g_module,
-      (u32) nal_length + (u32) host_length + NAL_MEMORY_EXTEND);
+      (u32) (nal_length + host_length + tail));
   g_wasm_stage = "idle";
+  if (data_address == 0) {
+    /* wasm malloc returning NULL (grow rejected at the page ceiling) would
+     * otherwise alias the allocation to offset 0 and trash the module data. */
+    LOGW("nal malloc rejected len=%u pages=%llu",
+        (unsigned int) nal_length,
+        (unsigned long long) g_env.memory.pages);
+    return 0;
+  }
   uint8_t* data = env_pointer(&g_env, data_address,
-      nal_length + host_length + NAL_MEMORY_EXTEND);
+      nal_length + host_length + tail);
   if (data == NULL) {
     return 0;
   }
@@ -713,7 +818,7 @@ static int decrypt_nal(const uint8_t* nal, size_t nal_length,
   output_length = functions[8](&g_module, tag_argument, data_address,
       (u32) nal_length, (u32) host_length);
   g_wasm_stage = "idle";
-  if (output_length > nal_length + host_length + NAL_MEMORY_EXTEND) {
+  if (output_length > nal_length + host_length + tail) {
     g_wasm_stage = "nal-free";
     w2c_cctv__h5e_Ca(&g_module, data_address);
     g_wasm_stage = "idle";
@@ -726,7 +831,22 @@ static int decrypt_nal(const uint8_t* nal, size_t nal_length,
     g_wasm_stage = "idle";
     return 0;
   }
-  memcpy(*result, data, output_length);
+  /* The dispatch/output calls above may trigger memory.grow inside the wasm,
+   * which reallocs memory.data and dangles the `data` pointer captured before
+   * them. Re-derive the host pointer from the (stable u32) address here —
+   * copying through the stale base crashed with SIGSEGV in memmove. */
+  {
+    uint8_t* fresh = env_pointer(&g_env, data_address, output_length);
+    if (fresh == NULL) {
+      free(*result);
+      *result = NULL;
+      g_wasm_stage = "nal-free";
+      w2c_cctv__h5e_Ca(&g_module, data_address);
+      g_wasm_stage = "idle";
+      return 0;
+    }
+    memcpy(*result, fresh, output_length);
+  }
   *result_length = output_length;
   g_wasm_stage = "nal-free";
   w2c_cctv__h5e_Ca(&g_module, data_address);
@@ -984,7 +1104,7 @@ static int decrypt_transport_stream(uint8_t* output, const uint8_t* input, size_
    * proxy connection and the video Surface alive across the boundary.
    * VOD keeps the session across segments instead (cctv-h5e-decrypt runs one
    * session over the whole file; MuMu-verified with the jsdecVOD entries). */
-  if (g_session_started && !g_vod_mode) {
+  if (g_session_started) {
     g_session_started = 0;
     g_should_decrypt = 0;
     g_ready = reset_module_state();
@@ -1067,7 +1187,9 @@ static jbyteArray decrypt_stream_common(
   jbyte* input;
   int trapped = 0;
   int decrypted = 0;
+  g_last_fail_reason[0] = '\0';
   if (transport_stream == NULL) {
+    snprintf(g_last_fail_reason, sizeof(g_last_fail_reason), "null-input");
     return NULL;
   }
   g_vod_mode = vod_mode;
@@ -1076,6 +1198,7 @@ static jbyteArray decrypt_stream_common(
   length = (*env)->GetArrayLength(env, transport_stream);
   input = (*env)->GetByteArrayElements(env, transport_stream, NULL);
   if (input == NULL) {
+    snprintf(g_last_fail_reason, sizeof(g_last_fail_reason), "jni-array-null");
     return NULL;
   }
   wasm_rt_trap_t trap = (wasm_rt_trap_t) wasm_rt_try(g_wasm_rt_jmp_buf);
@@ -1089,6 +1212,10 @@ static jbyteArray decrypt_stream_common(
     LOGE("wasm trap during %s: %s nalType=%d nalLen=%u updateTag=%s",
         g_wasm_stage, wasm_rt_strerror(trap), g_current_nal_type,
         (unsigned int) g_current_nal_length, g_current_update_tag);
+    snprintf(g_last_fail_reason, sizeof(g_last_fail_reason),
+             "trap@%s %s nalType=%d nalLen=%u tag=%s",
+             g_wasm_stage, wasm_rt_strerror(trap), g_current_nal_type,
+             (unsigned int) g_current_nal_length, g_current_update_tag);
     trapped = 1;
     g_ready = 0;
     g_session_started = 0;
@@ -1102,6 +1229,7 @@ static jbyteArray decrypt_stream_common(
   if (g_decrypt_cancelled) {
     (*env)->ReleaseByteArrayElements(env, transport_stream, input, JNI_ABORT);
     LOGI("CCTV decrypt cancelled for channel switch");
+    snprintf(g_last_fail_reason, sizeof(g_last_fail_reason), "cancelled");
     return NULL;
   }
   if (!decrypted) {
@@ -1114,6 +1242,11 @@ static jbyteArray decrypt_stream_common(
     }
     (*env)->ReleaseByteArrayElements(env, transport_stream, input, JNI_ABORT);
     LOGW("Rejecting transport stream because no encrypted video NAL was decoded");
+    /* init 失败（module-reset/player-tag/fetch 回调）已写更早的原因，别覆盖 */
+    if (g_last_fail_reason[0] == '\0') {
+      snprintf(g_last_fail_reason, sizeof(g_last_fail_reason),
+               "no-encrypted-NAL (no accepted encrypted video NAL)");
+    }
     return NULL;
   }
   (*env)->ReleaseByteArrayElements(env, transport_stream, input, 0);
@@ -1152,10 +1285,9 @@ Java_com_mytvb_feature_cctv_h5e_CctvH5eDecryptor_cancelPendingDecrypts(JNIEnv* e
   LOGI("CCTV decrypt cancellation generation=%u", generation);
 }
 
-JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_h5e_CctvH5eDecryptor_releaseThreadContext(JNIEnv* env, jclass clazz) {
-  (void) env;
-  (void) clazz;
+/* 释放「本线程」的 wasm 上下文。Java 显式调用与 pthread 退出析构共用；
+ * 二次调用安全（g_runtime_initialized 已归零则直接返回）。 */
+static void release_thread_context_impl(void) {
   if (!g_runtime_initialized) {
     return;
   }
@@ -1173,4 +1305,44 @@ Java_com_mytvb_feature_cctv_h5e_CctvH5eDecryptor_releaseThreadContext(JNIEnv* en
   g_vod_tag_argument = 0;
   g_worker_clock_frozen = 0;
   g_wasm_stage = "idle";
+  LOGI("h5e thread context released");
+}
+
+JNIEXPORT void JNICALL
+Java_com_mytvb_feature_cctv_h5e_CctvH5eDecryptor_releaseThreadContext(JNIEnv* env, jclass clazz) {
+  (void) env;
+  (void) clazz;
+  release_thread_context_impl();
+}
+
+/* 最近一次 decryptTransportStream/decryptVodTransportStream 返回 null 的原因。
+ * 只对「同线程紧接着的那次失败」有意义（__thread）；成功或未跑过则返回 null。 */
+JNIEXPORT jstring JNICALL
+Java_com_mytvb_feature_cctv_h5e_CctvH5eDecryptor_lastDecryptFailureReason(
+    JNIEnv* env, jclass clazz) {
+  (void) clazz;
+  if (g_last_fail_reason[0] == '\0') {
+    return NULL;
+  }
+  return (*env)->NewStringUTF(env, g_last_fail_reason);
+}
+
+/* ---------------------------------------------------------------- 取证入口（命令行，不进 App 链路） */
+
+int cctv_h5e_host_decrypt_vod(const uint8_t* input, size_t length, uint8_t* output) {
+  g_vod_mode = 1;
+  g_decrypt_generation = __sync_add_and_fetch(&g_cancel_generation, 0);
+  g_decrypt_cancelled = 0;
+  gettimeofday(&g_worker_now, NULL);
+  wasm_rt_trap_t trap = (wasm_rt_trap_t) wasm_rt_try(g_wasm_rt_jmp_buf);
+  if (trap == WASM_RT_TRAP_NONE) {
+    return decrypt_transport_stream(output, input, length) ? 1 : 0;
+  }
+  LOGE("host trap during %s: %s nalType=%d nalLen=%u updateTag=%s",
+      g_wasm_stage, wasm_rt_strerror(trap), g_current_nal_type,
+      (unsigned int) g_current_nal_length, g_current_update_tag);
+  g_ready = 0;
+  g_session_started = 0;
+  g_worker_clock_frozen = 0;
+  return -1;
 }

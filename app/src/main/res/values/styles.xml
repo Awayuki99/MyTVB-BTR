@@ -10,7 +10,11 @@
         <item name="subBackgroundColor">@color/subBackgroundColorBlue</item>
         <item name="tabBarHighlight">@color/tab_highlightBlue</item>
         <item name="tabBarNormal">@color/tab_normalBlue</item>
+        <item name="focusFillColor">@color/focusFillBlue</item>
+        <item name="focusFillPressedColor">@color/focusFillBluePressed</item>
+        <item name="focusEdgeColor">@color/focusEdgeBlue</item>
         <item name="thirdBackgroundColor">@color/thirdBackgroundColorBlue</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="ClassicsTheme" parent="@style/Theme.Blbl">
         <item name="backgroundColor">@color/transparent</item>
@@ -24,8 +28,23 @@
         <item name="tabBarHighlight">@color/tab_highlightClassic</item>
         <item name="tabBarNormal">@color/divideColorPink</item>
         <item name="thirdBackgroundColor">@color/thirdBackgroundColorClassic</item>
+        <!-- 焦点块方案B（issue#179）：粉系壁纸吸掉中性白雾、与选中暗紫胶囊混淆——
+             雾底改品牌粉36%，条用品牌粉实色提亮（原实色粉整卡刺眼，白字难辨） -->
+        <item name="focusFillColor">@color/focusFillClassic</item>
+        <item name="focusFillPressedColor">@color/focusFillClassicPressed</item>
+        <item name="focusEdgeColor">@color/biliPink</item>
+        <!-- 页签焦点底：colorControlHighlight 实色粉与选中页签同色（issue#156/#179 相撞），
+             改粉雾36%+1.02缩放，与列表焦点同语言 -->
+        <item name="tabFocusHighlight">@color/focusFillClassic</item>
+        <!-- 经典主题补按钮描边：弹窗白底/页面壁纸底上给按钮勾出边界，
+             焦点框配合实色粉焦点底可辨（issue#156） -->
+        <item name="buttonStrokeColor">@color/buttonStrokeDark</item>
+        <!-- 弹窗壳铺壁纸同源暗化图（由 background_image.webp 裁切压暗、四边圆角渐隐生成），
+             让弹窗与整页壁纸同一质感，取代原来与壁纸割裂的纯色 #2E1A24 -->
+        <item name="dialogCardImage">@drawable/dialog_card_image_classic</item>
     </style>
     <style name="DarkTheme" parent="@style/Theme.Blbl">
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="DialogTheme" parent="@style/Theme.Blbl">
         <item name="android:windowBackground">@android:color/transparent</item>
@@ -147,6 +166,14 @@
         <item name="tabBarHighlight">@color/tab_highlightPink</item>
         <item name="tabBarNormal">@color/fourthBackgroundColor</item>
         <item name="thirdBackgroundColor">@color/thirdBackgroundColorPink</item>
+        <!-- 焦点块方案B（issue#179）：浅粉壁纸撞粉条——黑18%雾+深粉条（黑6%白系雾太弱，
+             验收反馈分不清焦点与选中） -->
+        <item name="focusFillColor">@color/focusFillPink</item>
+        <item name="focusFillPressedColor">@color/focusFillPinkPressed</item>
+        <item name="focusEdgeColor">@color/focusEdgePink</item>
+        <!-- 页签焦点底：colorControlHighlight=biliPink 实粉撞浅粉选中块，改黑18%雾 -->
+        <item name="tabFocusHighlight">@color/focusFillPink</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="PurpleTheme" parent="@style/Theme.Blbl">
         <item name="backgroundColor">@color/systemBackgroundColorPurple</item>
@@ -156,7 +183,11 @@
         <item name="subBackgroundColor">@color/subBackgroundColorPurple</item>
         <item name="tabBarHighlight">@color/tab_highlightPurple</item>
         <item name="tabBarNormal">@color/tab_normalPurple</item>
+        <item name="focusFillColor">@color/focusFillPurple</item>
+        <item name="focusFillPressedColor">@color/focusFillPurplePressed</item>
+        <item name="focusEdgeColor">@color/focusEdgePurple</item>
         <item name="thirdBackgroundColor">@color/thirdBackgroundColorPurple</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="RedTheme" parent="@style/Theme.Blbl">
         <item name="backgroundColor">@color/systemBackgroundColorRed</item>
@@ -166,7 +197,11 @@
         <item name="subBackgroundColor">@color/subBackgroundColorRed</item>
         <item name="tabBarHighlight">@color/tab_highlightRed</item>
         <item name="tabBarNormal">@color/tab_normalRed</item>
+        <item name="focusFillColor">@color/focusFillRed</item>
+        <item name="focusFillPressedColor">@color/focusFillRedPressed</item>
+        <item name="focusEdgeColor">@color/focusEdgeRed</item>
         <item name="thirdBackgroundColor">@color/thirdBackgroundColorRed</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="SearchPageTabText" parent="@android:style/TextAppearance.Widget.TabWidget">
         <item name="android:textSize">@dimen/px32</item>
@@ -198,15 +233,34 @@
         <item name="tabBarHighlight">@color/fourthBackgroundColor</item>
         <item name="tabBarNormal">@color/tab_normal</item>
         <item name="tabBarSelected">@color/white</item>
-        <item name="thirdBackgroundColor">@color/backgroundColor</item>
+        <!-- 黑主题第三层（弹窗壳/设置行聚焦底）：原指 backgroundColor(#050505 近纯黑)，
+             弹窗壳 dialog_background 改走 attr 后黑主题弹窗变纯黑不可读（用户实测）；
+             归位到 thirdBackgroundColor(#454545)，与 issue#144 前静态 #3D3D3D 同语义 -->
+        <item name="thirdBackgroundColor">@color/thirdBackgroundColor</item>
+        <!-- 焦点块方案B（issue#179）：基座默认 = 黑主题（白10%底 + 紫条），蓝/紫/红/经典覆写条色 -->
+        <item name="focusFillColor">@color/focusFillDark</item>
+        <item name="focusFillPressedColor">@color/focusFillDarkPressed</item>
+        <item name="focusEdgeColor">@color/focusEdgeDark</item>
+        <!-- 圆形页签焦点底：基座（黑/蓝/紫/红）= 半透明紫，与 colorControlHighlight 等值原样 -->
+        <item name="tabFocusHighlight">@color/colorAccent2</item>
+        <item name="buttonStrokeColor">@color/buttonStrokeDark</item>
+        <!-- 时钟胶囊底板白系：基座各主题（黑/蓝/紫/红/经典壁纸）页面底都是深色，
+             白/粉浅底在 WhiteTheme 覆写 -->
+        <item name="clockPillBackground">@color/clockPillBgDark</item>
+        <item name="clockPillStroke">@color/clockPillStrokeDark</item>
     </style>
+    <!-- 以下三个 manifest 主题直接作为 Activity/Application 主题，兜底 dialogCardImage，
+         避免冷启动/启动页阶段 inflate 弹窗布局时 ?attr/dialogCardImage 解析不到而抛
+         NotFoundException（弹窗生效值仍由 Activity 运行期的六套主题决定） -->
     <style name="Theme.MyBLBL" parent="@style/Theme.Blbl">
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="Theme.MyBLBL.Main" parent="@style/Theme.Blbl">
         <item name="android:windowAnimationStyle">@style/WindowAnimationNone</item>
         <item name="android:windowNoTitle">true</item>
         <item name="windowNoTitle">true</item>
         <item name="windowActionBar">false</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="Theme.MyBLBL.Launcher" parent="@style/Theme.Blbl">
         <item name="android:windowBackground">@drawable/bg_splash</item>
@@ -217,6 +271,7 @@
         <item name="windowNoTitle">true</item>
         <item name="windowActionBar">false</item>
         <item name="backgroundColor">@color/systemBackgroundColor</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
     </style>
     <style name="TopPageTabText" parent="@android:style/TextAppearance.Widget.TabWidget">
         <item name="android:textSize">@dimen/px40</item>
@@ -230,29 +285,44 @@
         <item name="android:textStyle">bold</item>
         <item name="android:background">@android:color/transparent</item>
     </style>
+    <!-- 白主题：B站官方配色（issue#144 后整体重做）。
+         页面底浅灰 #F6F7F8、卡片/设置行/弹窗纯白、强调色 B站粉 #FB7299（accent/colorPrimary/
+         焦点高亮/选中 tab 统一），焦点卡=饱和粉整卡+聚焦白字（textLayer 聚焦白字逻辑天然兼容）。 -->
     <style name="WhiteTheme" parent="@style/Theme.AppCompat.Light.NoActionBar">
         <item name="android:textColorPrimary">@color/textColorLight</item>
         <item name="android:textColorSecondary">@color/subTextColorLight</item>
         <item name="android:windowAnimationStyle">@style/WindowAnimationTransition</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@color/systemBackgroundColorLight</item>
         <item name="backgroundColor">@color/systemBackgroundColorLight</item>
-        <item name="buttonBackgroundColor">@color/subBackgroundColorLight</item>
-        <item name="colorAccent">@color/colorAccent</item>
-        <item name="colorControlHighlight">@color/colorAccent2</item>
+        <item name="buttonBackgroundColor">@color/buttonBackgroundLight</item>
+        <item name="colorAccent">@color/biliPink</item>
+        <item name="colorControlHighlight">@color/biliPink</item>
         <item name="colorOnPrimary">@color/white</item>
         <item name="colorOnSecondary">@color/black</item>
-        <item name="colorPrimary">@color/purple_500</item>
-        <item name="colorPrimaryVariant">@color/purple_700</item>
+        <item name="colorPrimary">@color/biliPink</item>
+        <item name="colorPrimaryVariant">@color/biliPink</item>
         <item name="colorSecondary">@color/teal_200</item>
         <item name="colorSecondaryVariant">@color/teal_700</item>
         <item name="dividerColor">@color/divideColorLight</item>
         <item name="fourthBackgroundColor">@color/fourthBackgroundColorLight</item>
         <item name="subBackgroundColor">@color/subBackgroundColorLight</item>
-        <item name="tabBarHighlight">@color/subBackgroundColorLight</item>
+        <item name="tabBarHighlight">@color/biliPink</item>
         <item name="tabBarNormal">@color/tab_normalLight</item>
-        <item name="tabBarSelected">@color/black</item>
+        <item name="tabBarSelected">@color/textColorLight</item>
         <item name="thirdBackgroundColor">@color/backgroundColorLight</item>
+        <!-- 焦点块方案B（issue#179）：浅底用黑6% tint + 粉条（PinkTheme 继承 LightTheme 一并生效） -->
+        <item name="focusFillColor">@color/focusFillLight</item>
+        <item name="focusFillPressedColor">@color/focusFillLightPressed</item>
+        <item name="focusEdgeColor">@color/biliPink</item>
+        <!-- 页签焦点底：colorControlHighlight=biliPink 实粉与选中页签 biliPink 完全同色，改黑6%雾 -->
+        <item name="tabFocusHighlight">@color/focusFillLight</item>
+        <item name="buttonStrokeColor">@color/divideColorLight</item>
+        <item name="dialogCardImage">@drawable/dialog_card_image_empty</item>
+        <!-- 时钟胶囊底板黑系：白/粉浅底页面（LightTheme/PinkTheme 继承） -->
+        <item name="clockPillBackground">@color/clockPillBgLight</item>
+        <item name="clockPillStroke">@color/clockPillStrokeLight</item>
     </style>
     <style name="WindowAnimationTransition" parent="">
         <item name="android:windowEnterAnimation">@android:anim/fade_in</item>

@@ -1,6 +1,7 @@
 package com.mytvb.ui.adapter
 
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -49,6 +50,7 @@ class SettingAdapter(
                         oldItem.model.key == newItem.model.key &&
                             oldItem.model.title == newItem.model.title &&
                             oldItem.model.info == newItem.model.info &&
+                            oldItem.model.description == newItem.model.description &&
                             oldItem.slot == newItem.slot
                     else -> false
                 }
@@ -58,9 +60,10 @@ class SettingAdapter(
 
     private var focusedPosition = RecyclerView.NO_POSITION
 
-    fun setData(newRows: List<SettingRow>) {
+    /** commitCallback：diff 落地（新列表已生效）后才回调，调用方才能可靠按新列表落焦。 */
+    fun setData(newRows: List<SettingRow>, commitCallback: (() -> Unit)? = null) {
         focusedPosition = RecyclerView.NO_POSITION
-        submitList(newRows)
+        submitList(newRows, commitCallback)
     }
 
     override fun getItemViewType(position: Int): Int {
@@ -183,6 +186,13 @@ class SettingAdapter(
         fun bindContent(row: SettingRow.Item) {
             binding.tvTitle.text = row.model.title
             binding.tvInfo.text = row.model.info
+            // 说明小字：无描述时收起不占行
+            if (row.model.description.isNotBlank()) {
+                binding.tvDesc.text = row.model.description
+                binding.tvDesc.visibility = View.VISIBLE
+            } else {
+                binding.tvDesc.visibility = View.GONE
+            }
         }
 
         fun bindFocusState(isFocused: Boolean, slot: Int) {
@@ -190,15 +200,12 @@ class SettingAdapter(
             binding.iconArrow.alpha = if (isFocused) 1f else 0.6f
             binding.tvInfo.alpha = if (isFocused) 1f else 0.8f
             if (isFocused) {
-                binding.clickView.setBackgroundResource(R.drawable.cell_background)
+                // 焦点态（issue#179 方案B）：素底+左缘主题色条，与设置左页签/评论面板同款
+                binding.clickView.setBackgroundResource(R.drawable.cell_background_strip)
             } else {
                 binding.clickView.setBackgroundResource(slotBackground(slot))
             }
-            binding.clickView.animate()
-                .scaleX(if (isFocused) 1.02f else 1f)
-                .scaleY(if (isFocused) 1.02f else 1f)
-                .setDuration(120L)
-                .start()
+            // 焦点/按压缩放由布局的 stateListAnimator（scale_focus_press）统一驱动，代码侧不再缩放
         }
 
         /** 非聚焦态按组内位置取拼接背景：单条组保持原独立卡片样式。 */

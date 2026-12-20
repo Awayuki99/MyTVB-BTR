@@ -1,6 +1,8 @@
 package com.mytvb.feature.player
 
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.MediaCrypto
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Handler
@@ -14,20 +16,28 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioOutputProvider
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import com.mytvb.core.common.log.AppLog
 import com.mytvb.core.common.media.VideoCodecSupport
 import com.mytvb.feature.player.settings.AudioBalanceSettings
@@ -38,23 +48,35 @@ import com.mytvb.model.video.quality.VideoCodecEnum
 object PlayerInstancePool {
     private const val TAG = "PlayerInstancePool"
     private const val IDLE_RELEASE_DELAY_MS = 45_000L
-    private const val TARGET_BUFFER_BYTES = 20 * 1024 * 1024 // 20MB
+    // 缓冲字节硬上限（issue#98 OOM）：海信 MT9655 等电视 Java heap 仅 ~192MB，4K60 高码率
+    // （AVC/AV1/HEVC 8~22Mbps 实测）下"按时间"参数（40s 前向+回看）合法就能占 100~190MB
+    // Java heap——1080p 时代定的窗口在 4K60 码率下就是内存炸弹（华为真机 dump 实证：
+    // 2594 个 64KB allocator 段=162MB，全部为合法缓冲持有，无泄漏；旧配置 50s+50s 在
+    // 13Mbps 下即 146MB，顶死海信 192MB heap 必 OOM）。改为字节上限优先后此值真正生效；
+    // 96MB 在 22Mbps 极端码率下仍有 35s 数据（远超 1s 起播门槛），8Mbps 常规 4K 下 96s，
+    // 并给 largeHeap 不足的电视留足 heap 裕量。1080P 低码率场景摸不到上限，体验无变化。
+    private const val TARGET_BUFFER_BYTES = 96 * 1024 * 1024 // 96MB
 
     // PCM AudioTrack 缓冲：日志里 500ms 缓冲出现 underrun，放宽到 750-2000ms 抵御软解/GC 抢占。
     private const val MIN_PCM_BUFFER_DURATION_US = 750_000
     private const val MAX_PCM_BUFFER_DURATION_US = 2_000_000
 
-    // 点播目标提前缓冲 45 秒；低于目标即补充，避免等到只剩十几秒。
-    private const val WIFI_MIN_BUFFER_MS = 45_000
-    private const val WIFI_MAX_BUFFER_MS = 45_000
-    private const val WIFI_BUFFER_FOR_PLAYBACK_MS = 6_000
-    private const val WIFI_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 6_000
+    // WiFi 下保持较快起播，但提高最小缓冲和重缓冲门槛，减少播放中反复 BUFFERING。
+    private const val WIFI_MIN_BUFFER_MS = 12_000
+    private const val WIFI_MAX_BUFFER_MS = 40_000
+    private const val WIFI_BUFFER_FOR_PLAYBACK_MS = 1_000
+    // rebuffer 恢复水位（issue#114）：3s 太抠——下载速度低于码率一半时，攒 3s 播 3s 又断粮，
+    // 形成"卡 2 秒播几秒再卡"的循环，循环周期=水位大小。10s 让波动型吞吐（均值够、瞬时不够）
+    // 被直接吸收；长期入不敷出的场景由网络卡顿救援（PlaybackFallbackController.handleNetworkStall）
+    // 换 CDN 兜底，不会干等攒水位。须 ≤ MIN_BUFFER_MS(12s)。
+    private const val WIFI_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 10_000
 
     // 移动数据下的缓冲参数：更保守，减少卡顿
-    private const val CELLULAR_MIN_BUFFER_MS = 45_000
-    private const val CELLULAR_MAX_BUFFER_MS = 45_000
-    private const val CELLULAR_BUFFER_FOR_PLAYBACK_MS = 6_000
-    private const val CELLULAR_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 6_000
+    private const val CELLULAR_MIN_BUFFER_MS = 16_000
+    private const val CELLULAR_MAX_BUFFER_MS = 50_000
+    private const val CELLULAR_BUFFER_FOR_PLAYBACK_MS = 1_500
+    // 同 WiFi 档（issue#114）：蜂窝 30Mbps 级出口下 3.5s 水位同样撑不起高码率流。
+    private const val CELLULAR_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 10_000
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -98,6 +120,10 @@ object PlayerInstancePool {
     }
 
     private fun sourceKey(bvid: String?, cid: Long): String = "${bvid.orEmpty()}#$cid"
+
+    /** [诊断] issue#112：当前挂载源身份（bvid#cid），供切集链路日志核对串台。 */
+    @Synchronized
+    fun attachedSourceKeyDescription(): String = attachedSourceKey ?: "none"
 
     @Synchronized
     fun prewarm(context: Context) {
@@ -294,19 +320,24 @@ object PlayerInstancePool {
         // 全屏播放场景视频轨本就不该被屏幕尺寸截断，设 MAX_VALUE 让全部轨进自适应候选。
         // 注入时机与编码偏好同步（setPreferredVideoCodec 同一 selector），每次构建必达。
         val isFastNetwork = isOnFastNetwork(context)
+        // BTR 的预取策略只用于启用加速的播放器，关闭时沿用原版网络分档。
+        val btrEnabled = com.mytvb.feature.player.btr.BtrSettingsStore.load().enabled
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isFastNetwork) WIFI_MIN_BUFFER_MS else CELLULAR_MIN_BUFFER_MS,
-                if (isFastNetwork) WIFI_MAX_BUFFER_MS else CELLULAR_MAX_BUFFER_MS,
-                if (isFastNetwork) WIFI_BUFFER_FOR_PLAYBACK_MS else CELLULAR_BUFFER_FOR_PLAYBACK_MS,
-                if (isFastNetwork) WIFI_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS else CELLULAR_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+                if (btrEnabled) 45_000 else if (isFastNetwork) WIFI_MIN_BUFFER_MS else CELLULAR_MIN_BUFFER_MS,
+                if (btrEnabled) 45_000 else if (isFastNetwork) WIFI_MAX_BUFFER_MS else CELLULAR_MAX_BUFFER_MS,
+                if (btrEnabled) 6_000 else if (isFastNetwork) WIFI_BUFFER_FOR_PLAYBACK_MS else CELLULAR_BUFFER_FOR_PLAYBACK_MS,
+                if (btrEnabled) 6_000 else if (isFastNetwork) WIFI_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS else CELLULAR_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
             .setTargetBufferBytes(TARGET_BUFFER_BYTES)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            // blbl 同款：保留约一个前向缓冲窗的回看数据（从关键帧起），
-            // 单击后退/来回扫这类"落在已播区间内"的 seek 直接命中内存缓冲，
-            // 不再丢弃数据重新走网络
-            .setBackBuffer(DefaultLoadControl.DEFAULT_MAX_BUFFER_MS, true)
+            // 字节上限优先（issue#98 OOM）：原 true 让时间窗架空 20MB 字节上限，4K60 下
+            // 前向 40s(~100MB)+回看 50s(~125MB) 全灌进 Java heap 必然 OOM；改 false 后
+            // totalBytesAllocated 触顶即停前向加载。低码率场景仍由时间窗主导，无感。
+            .setPrioritizeTimeOverSizeThresholds(false)
+            // 回看缓冲收窄（issue#98 OOM）：回看内存只按时长裁剪、不受字节上限约束，
+            // DEFAULT_MAX_BUFFER_MS(50s) 在 20Mbps 下独占 ~125MB。12s(~30MB) 仍覆盖
+            // "单击后退/来回扫"的常见回看距离，命中内存缓冲的收益保留。
+            .setBackBuffer(12_000, true)
             .build()
         // 无缝清晰度的组间钦点（锁定 qn/codec 直接选对应编码组，绕开 media3 组间比较的
         // 不可控行为——issue#101 实测偏好注入方向正确仍被 AV1 组反超，见该类注释）。
@@ -447,6 +478,39 @@ object PlayerInstancePool {
                     .build()
                 return SkipSampleTolerantAudioSink(delegate)
             }
+
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>
+            ) {
+                super.buildVideoRenderers(
+                    context, extensionRendererMode, mediaCodecSelector,
+                    enableDecoderFallback, eventHandler, eventListener,
+                    allowedVideoJoiningTimeMs, out
+                )
+                // super 构建的首个视频 renderer（MediaCodecVideoRenderer）换成带
+                // frame-rate 声明防御的子类；Builder 只设 super 实际生效的项，
+                // codecAdapterFactory 与 experimental 开关均未改过、保持库默认等价。
+                val idx = out.indexOfFirst { it is MediaCodecVideoRenderer }
+                if (idx >= 0) {
+                    out[idx] = FrameRateCapAwareVideoRenderer(
+                        MediaCodecVideoRenderer.Builder(context)
+                            .setMediaCodecSelector(mediaCodecSelector)
+                            .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                            .setEnableDecoderFallback(enableDecoderFallback)
+                            .setEventHandler(eventHandler)
+                            .setEventListener(eventListener)
+                            .setMaxDroppedFramesToNotify(50)
+                    )
+                    AppLog.i(TAG, "video renderer swapped: FrameRateCapAware installed at $idx")
+                }
+            }
         }
     }
 
@@ -464,6 +528,9 @@ object PlayerInstancePool {
      * 修法：断言违例时 flush 重置 sink 状态后重试一次（flush 会释放残留 inputBuffer 并清空
      * 待写数据，代价为丢一小段音频，好于整轮崩溃重建）。二次失败则上抛走原错误链。
      */
+    // Kotlin `by` 委托只为抽象方法生成转发；AudioSink 的 default 方法（release()/setPlayerId/
+    // setClock/setOutputStreamOffsetUs 等，见下方逐个补齐）不转发会落回接口空实现，
+    // DefaultAudioSink.release() 永不执行 → AudioManager 设备回调不注销（heap dump 实证泄漏）。
     private class SkipSampleTolerantAudioSink(
         private val delegate: AudioSink
     ) : AudioSink by delegate {
@@ -484,6 +551,96 @@ object PlayerInstancePool {
                 delegate.flush()
                 delegate.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
             }
+        }
+
+        // ---- 以下为 AudioSink（media3 1.9.3）带 default 实现的方法，委托不自动转发，逐个显式转 ----
+
+        override fun setPlayerId(playerId: PlayerId?) {
+            delegate.setPlayerId(playerId)
+        }
+
+        override fun setClock(clock: Clock) {
+            delegate.setClock(clock)
+        }
+
+        override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport {
+            return delegate.getFormatOffloadSupport(format)
+        }
+
+        override fun setPreferredDevice(audioDeviceInfo: AudioDeviceInfo?) {
+            delegate.setPreferredDevice(audioDeviceInfo)
+        }
+
+        override fun setVirtualDeviceId(virtualDeviceId: Int) {
+            delegate.setVirtualDeviceId(virtualDeviceId)
+        }
+
+        override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+            delegate.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        }
+
+        override fun setOffloadMode(offloadMode: Int) {
+            delegate.setOffloadMode(offloadMode)
+        }
+
+        override fun setOffloadDelayPadding(delayInFrames: Int, paddingInFrames: Int) {
+            delegate.setOffloadDelayPadding(delayInFrames, paddingInFrames)
+        }
+
+        override fun setAudioOutputProvider(audioOutputProvider: AudioOutputProvider) {
+            delegate.setAudioOutputProvider(audioOutputProvider)
+        }
+
+        override fun release() {
+            delegate.release()
+        }
+    }
+
+    /**
+     * 片源帧率超出 codec 能力声明时，剥掉 configure 下发的 frame-rate 提示（issue#113 对拍 BT）。
+     *
+     * 因果链：电视芯片 codec 的能力声明（MediaCodecInfo.VideoCapabilities.maxFrameRate）普遍
+     * 保守，MTK 老平台尤甚——雷鸟鹤6 同档机常只声明 30fps 而实际硬解 60fps 片源无压力。
+     * media3 会把片源 Format.frameRate 原样塞进 configure 的 MediaFormat["frame-rate"]，
+     * 这类 codec 要么因能力匹配判死 init 失败，要么按声明值限速解码导致持续掉帧（体感
+     * "播放卡顿"）。剥法＝把传给 super 的 format 换成 frameRate=NO_VALUE 的副本（media3
+     * 见 NO_VALUE 即不塞该键，与 BT 反编译 a/RK.java 的"置 -1 不下发"同款）；该键仅为
+     * 解码调度提示、非码流参数，剥掉不影响解码正确性。仅当片源帧率 > 声明上限才介入，
+     * 声明能力足够的 codec 行为不变。
+     */
+    private class FrameRateCapAwareVideoRenderer(
+        builder: MediaCodecVideoRenderer.Builder
+    ) : MediaCodecVideoRenderer(builder) {
+
+        override fun getMediaCodecConfiguration(
+            codecInfo: MediaCodecInfo,
+            format: Format,
+            crypto: MediaCrypto?,
+            operatingRate: Float
+        ): MediaCodecAdapter.Configuration {
+            val frameRate = format.frameRate
+            if (frameRate != Format.NO_VALUE.toFloat() && frameRate > 0f) {
+                // 声明上限取 supportedFrameRates().upper（全局保守值：最小分辨率下限）；
+                // 声明保守的芯片误剥也仅少一个调度提示，代价可忽略。
+                val declaredMax = runCatching {
+                    codecInfo.capabilities?.videoCapabilities
+                        ?.supportedFrameRates?.upper?.toFloat() ?: -1f
+                }.getOrDefault(-1f)
+                if (declaredMax > 0f && frameRate > declaredMax) {
+                    AppLog.i(
+                        TAG,
+                        "strip frame-rate hint: source ${frameRate}fps over codec " +
+                            "${codecInfo.name} declared max ${declaredMax}fps"
+                    )
+                    val stripped = format.buildUpon()
+                        .setFrameRate(Format.NO_VALUE.toFloat())
+                        .build()
+                    return super.getMediaCodecConfiguration(
+                        codecInfo, stripped, crypto, operatingRate
+                    )
+                }
+            }
+            return super.getMediaCodecConfiguration(codecInfo, format, crypto, operatingRate)
         }
     }
 

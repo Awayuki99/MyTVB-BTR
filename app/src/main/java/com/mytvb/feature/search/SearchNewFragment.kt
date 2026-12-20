@@ -33,6 +33,7 @@ import com.mytvb.ui.activity.LivePlayerActivity
 import com.mytvb.core.common.content.ContentFilter
 import com.mytvb.core.ui.base.BaseFragment
 import com.mytvb.core.ui.base.OnBackPressedHandler
+import com.mytvb.core.ui.base.isPortraitScreen
 import com.mytvb.ui.activity.MainActivity
 import com.mytvb.ui.fragment.main.MainTabFocusTarget
 import com.mytvb.feature.detail.UserSpaceFragment
@@ -210,8 +211,8 @@ class SearchNewFragment :
     }
 
     private fun setupInput() {
-        // 焦点即呼出系统输入法：真机盒子无 IME 时 showSoftInput 静默失败，行为退回自家屏上键盘，无损
-        binding.editText.showSoftInputOnFocus = false
+        // 竖屏手机直接弹系统输入法；横屏盒子保持 showSoftInputOnFocus=false 由显式调用触发
+        binding.editText.showSoftInputOnFocus = resources.isPortraitScreen()
         binding.editText.setOnFocusChangeListener { _, hasFocus ->
             if (hasFocus) {
                 showSystemInputMethod()
@@ -368,7 +369,10 @@ class SearchNewFragment :
             tabFocusable = true,
             onNavigateDown = { focusCurrentResultContent() },
             // tab 上方是结果搜索框；不传会走框架默认，焦点越层逃去主页侧栏
-            onNavigateUp = { focusResultHeader() }
+            onNavigateUp = { focusResultHeader() },
+            // 首个 tab 左键：tab 栏已被扩展恒消费（不传回调=焦点原地不动），显式指到主边栏
+            onNavigateLeft = ::focusSidebarCurrentTabFromTab,
+            autoSwitchOnFocus = true
         )
         PagePerfLogger.mark("Search", "result_setup_end", setupStartMs)
         return adapter
@@ -579,18 +583,32 @@ class SearchNewFragment :
 
     private fun showSearchPanel() {
         isResultPanelVisible = false
+        val isPortrait = resources.isPortraitScreen()
         binding.viewSearchResult.isVisible = false
         binding.layoutSearchInput.isVisible = true
-        binding.viewKeyboard.isVisible = true
+        binding.viewKeyboard.isVisible = !isPortrait
         binding.recyclerViewEnd.isVisible = true
         binding.textSearchEmpty.isVisible = false
         handleInputChanged(binding.editText.text?.toString().orEmpty(), requestSuggest = true)
         syncCenterColumn()
-        binding.viewKeyboard.postDelayed({
-            if (isAdded && binding.viewKeyboard.isVisible) {
-                restoreSearchPanelFocus()
-            }
-        }, SEARCH_PANEL_FOCUS_DELAY_MS)
+        if (!isPortrait) {
+            binding.viewKeyboard.postDelayed({
+                if (isAdded && binding.viewKeyboard.isVisible && !isFocusInsideTabBar()) {
+                    restoreSearchPanelFocus()
+                }
+            }, SEARCH_PANEL_FOCUS_DELAY_MS)
+        }
+    }
+
+    private fun isFocusInsideTabBar(): Boolean {
+        val focused = activity?.currentFocus ?: return false
+        if (!focused.isShown) return false
+        var current: Any? = focused
+        while (current is View) {
+            if (current is com.mytvb.core.ui.navigation.TabBarView) return true
+            current = current.parent
+        }
+        return false
     }
 
     // 结果面板顶部搜索框选中（点击/OK）：收面板回编辑态，原词已带在输入框，焦点即弹系统输入法
@@ -606,10 +624,14 @@ class SearchNewFragment :
             return
         }
 
+        val isPortrait = resources.isPortraitScreen()
         val input = binding.editText.text?.toString().orEmpty().trim()
         if (input.isNotEmpty() && latestSuggests.isNotEmpty()) {
             centerAdapter.setData(latestSuggests)
             binding.recyclerViewCenter.isVisible = true
+            if (isPortrait) {
+                binding.recyclerViewEnd.isVisible = false
+            }
         } else {
             val historyModels = buildList {
                 if (recentSearches.isNotEmpty()) {
@@ -621,6 +643,9 @@ class SearchNewFragment :
             }
             centerAdapter.setData(historyModels)
             binding.recyclerViewCenter.isVisible = historyModels.isNotEmpty()
+            if (isPortrait) {
+                binding.recyclerViewEnd.isVisible = true
+            }
         }
     }
 
@@ -785,7 +810,10 @@ class SearchNewFragment :
             tabFocusable = true,
             onNavigateDown = { focusCurrentResultContent() },
             // tab 上方是结果搜索框；不传会走框架默认，焦点越层逃去主页侧栏
-            onNavigateUp = { focusResultHeader() }
+            onNavigateUp = { focusResultHeader() },
+            // 首个 tab 左键：tab 栏已被扩展恒消费（不传回调=焦点原地不动），显式指到主边栏
+            onNavigateLeft = ::focusSidebarCurrentTabFromTab,
+            autoSwitchOnFocus = true
         )
         viewModel.searchPageStates.value.forEach { (type, state) ->
             adapter.submitState(type, state.items, state.loading, state.hasMore)
@@ -920,6 +948,11 @@ class SearchNewFragment :
             type = adapter.getPageType(binding.viewPagerResult.currentItem),
             anchorView = anchorView
         )
+    }
+
+    /** 首个 tab 上按 LEFT：回到主边栏当前激活按钮（搜索页=搜索按钮，与卡片左边缘兜底一致）。 */
+    private fun focusSidebarCurrentTabFromTab(): Boolean {
+        return mainActivity?.focusSidebarCurrentTab() == true
     }
 
     private fun focusResultHeader(

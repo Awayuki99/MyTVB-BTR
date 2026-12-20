@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 后台播放：MediaSessionService 以 mediaPlayback 前台服务托管播放 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature
         android:name="android.hardware.wifi"
@@ -27,6 +31,7 @@
         android:enableOnBackInvokedCallback="true"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
+        android:largeHeap="true"
         android:label="@string/app_name"
         android:localeConfig="@xml/locales_config"
         android:networkSecurityConfig="@xml/network_security_config"
@@ -37,7 +42,6 @@
         <activity
             android:name=".ui.activity.SplashActivity"
             android:exported="true"
-            android:screenOrientation="landscape"
             android:configChanges="screenSize|orientation|keyboardHidden"
             android:theme="@style/Theme.MyBLBL.Launcher"
             tools:ignore="DiscouragedApi">
@@ -52,18 +56,16 @@
             android:name=".ui.activity.MainActivity"
             android:exported="false"
             android:launchMode="singleTop"
-            android:screenOrientation="landscape"
             android:configChanges="screenSize|orientation|keyboardHidden"
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.MyBLBL.Main"
             tools:ignore="DiscouragedApi" />
 
-        <!-- 平板重力感应：跟随传感器在正/反向横屏间切换；TV 无传感器时退化为固定横屏 -->
+        <!-- 方向由 UiOrientation 统一管理：默认横屏（sensorLandscape），设置切竖屏后支持竖屏半屏态与手动全屏切换 -->
         <activity
             android:name=".ui.activity.PlayerActivity"
             android:exported="false"
             android:launchMode="singleTop"
-            android:screenOrientation="sensorLandscape"
             android:configChanges="screenSize|orientation|keyboardHidden"
             android:theme="@style/Theme.MyBLBL"
             tools:ignore="DiscouragedApi" />
@@ -71,41 +73,47 @@
         <activity
             android:name=".ui.activity.LivePlayerActivity"
             android:exported="false"
-            android:screenOrientation="sensorLandscape"
             android:configChanges="screenSize|orientation|keyboardHidden"
             android:theme="@style/Theme.MyBLBL"
             tools:ignore="DiscouragedApi" />
 
-        <activity
-            android:name=".ui.activity.CctvPlayerActivity"
-            android:exported="false"
-            android:screenOrientation="sensorLandscape"
-            android:configChanges="screenSize|orientation|keyboardHidden"
-            android:theme="@style/Theme.MyBLBL"
-            tools:ignore="DiscouragedApi" />
-
-        <!-- CCTV 影视（央视片库点播，WebView 承载官方页面播放器 + 自研控制条） -->
+        <!-- CCTV 影视（央视片库点播，WebView 承载官方页面播放器 + 自研控制条，独立 :web 进程隔离内存） -->
         <activity
             android:name=".ui.activity.CctvVodPlayerActivity"
             android:exported="false"
-            android:screenOrientation="sensorLandscape"
+            android:process=":web"
             android:configChanges="screenSize|orientation|keyboardHidden"
             android:theme="@style/Theme.MyBLBL"
             tools:ignore="DiscouragedApi" />
 
-        <!-- TV 直播（Marmot 引擎，WebView + tv-web 脚本） -->
+        <!-- TV 直播（Marmot 引擎，WebView + tv-web 脚本，独立 :web 进程隔离内存） -->
         <activity
             android:name=".ui.activity.MarmotLiveActivity"
             android:exported="false"
-            android:screenOrientation="landscape"
+            android:process=":web"
             android:configChanges="screenSize|orientation|keyboardHidden|screenLayout|uiMode"
             android:theme="@style/Theme.MyBLBL"
             tools:ignore="DiscouragedApi" />
 
+        <!-- 红果短剧独立播放器（media3，与 B 站 PlayerActivity 隔离） -->
+        <activity
+            android:name=".feature.hongguo.HongguoPlayerActivity"
+            android:exported="false"
+            android:configChanges="screenSize|orientation|keyboardHidden|screenLayout|uiMode"
+            android:theme="@style/Theme.MyBLBL" />
+
         <activity
             android:name=".ui.activity.GaiaVgateActivity"
             android:exported="false"
-            android:screenOrientation="landscape"
+            android:configChanges="screenSize|orientation|keyboardHidden"
+            android:theme="@style/Theme.MyBLBL"
+            tools:ignore="DiscouragedApi" />
+
+        <!-- geetest 验证网页专用页，跑在 :web 进程，主进程的 GaiaVgateActivity 壳不再创建 WebView -->
+        <activity
+            android:name=".ui.activity.GaiaVgateWebActivity"
+            android:exported="false"
+            android:process=":web"
             android:configChanges="screenSize|orientation|keyboardHidden"
             android:theme="@style/Theme.MyBLBL"
             tools:ignore="DiscouragedApi" />
@@ -120,6 +128,36 @@
                 android:resource="@xml/file_paths_update" />
         </provider>
 
+
+        <receiver
+            android:name=".feature.player.shortcut.DebugShortcutBinder"
+            android:exported="false" />
+
+        <!-- 更新包 Session 安装结果回调（issue#129：U 盘安装包走 PackageInstaller） -->
+        <receiver
+            android:name=".core.common.update.UpdateInstallReceiver"
+            android:exported="false" />
+
+        <!-- 后台播放：MediaSessionService 以 mediaPlayback 前台服务托管各宿主 ExoPlayer -->
+        <service
+            android:name=".feature.player.session.PlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
+
+        <!-- :web 进程的 CCTV 页面后台播放，声明与 PlaybackService 一致，仅进程不同 -->
+        <service
+            android:name=".feature.player.session.CctvPlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback"
+            android:process=":web">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

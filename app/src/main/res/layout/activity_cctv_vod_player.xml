@@ -35,8 +35,10 @@
         android:background="@android:color/black"
         android:visibility="gone" />
 
-    <ProgressBar
+    <!-- 加载圈：手绘矢量 B 站小电视加载动效（墙钟+VSync 自驱动，不受电视 ROM 动画缩放=0 影响） -->
+    <com.mytvb.core.ui.view.BiliLoadingView
         android:id="@+id/loading"
+        android:contentDescription="@string/loading"
         android:layout_width="@dimen/px80"
         android:layout_height="@dimen/px80"
         android:layout_gravity="center"
@@ -84,10 +86,13 @@
         android:layout_gravity="end|top"
         android:layout_marginTop="@dimen/px18"
         android:layout_marginEnd="@dimen/px50"
-        android:shadowColor="@color/black"
-        android:shadowRadius="7"
+        android:background="@drawable/clock_pill_on_video"
+        android:paddingStart="@dimen/clockPillPaddingH"
+        android:paddingEnd="@dimen/clockPillPaddingH"
+        android:paddingTop="@dimen/clockPillPaddingV"
+        android:paddingBottom="@dimen/clockPillPaddingV"
         android:textColor="@color/white"
-        android:textSize="@dimen/px50"
+        android:textSize="@dimen/clockPillTextSize"
         android:textStyle="bold"
         android:visibility="gone" />
 
@@ -125,10 +130,13 @@
             android:layout_gravity="end|top"
             android:layout_marginTop="@dimen/px8"
             android:layout_marginEnd="@dimen/px20"
-            android:shadowColor="@color/black"
-            android:shadowRadius="7"
+            android:background="@drawable/clock_pill_on_video"
+            android:paddingStart="@dimen/clockPillPaddingH"
+            android:paddingEnd="@dimen/clockPillPaddingH"
+            android:paddingTop="@dimen/clockPillPaddingV"
+            android:paddingBottom="@dimen/clockPillPaddingV"
             android:textColor="@color/white"
-            android:textSize="@dimen/px50"
+            android:textSize="@dimen/clockPillTextSize"
             android:textStyle="bold" />
     </FrameLayout>
 
@@ -200,7 +208,7 @@
                 android:layout_marginStart="@dimen/px20"
                 android:background="@drawable/cell_background"
                 android:clickable="true"
-                android:contentDescription="@string/cctv_quality"
+                android:contentDescription="@string/video_quality"
                 android:focusable="true"
                 android:padding="@dimen/px23"
                 android:src="@drawable/ic_player_setting" />

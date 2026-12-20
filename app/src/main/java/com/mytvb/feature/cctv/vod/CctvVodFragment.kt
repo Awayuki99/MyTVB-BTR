@@ -1,6 +1,9 @@
 package com.mytvb.feature.cctv.vod
 
+import com.mytvb.core.ui.video.resolveThemedTextColor
+
 import android.content.Intent
+import android.os.Bundle
 import android.content.res.ColorStateList
 import android.util.TypedValue
 import android.view.KeyEvent
@@ -168,7 +171,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
 
     private fun updateSearchButton() {
         binding.buttonSearch.text = if (searchQuery.isBlank()) {
-            getString(R.string.cctv_vod_search)
+            getString(R.string.search)
         } else {
             getString(R.string.cctv_vod_search_keyword_format, searchQuery)
         }
@@ -189,7 +192,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         reload()
     }
 
-    /** 重选本 tab / 菜单键：回顶并聚焦第一张卡片（与分区页一致的刷新语义）。 */
+    /** 侧栏重选本 tab = 重拉当前数据源；菜单键 = 回顶并聚焦第一张卡片。 */
     override fun initObserver() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -197,7 +200,8 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
                     if (isHidden) return@collectLatest
                     when (event) {
                         is MainNavigationViewModel.Event.MainTabReselected ->
-                            if (event.index == TAB_INDEX) scrollToTopAndFocus()
+                            // 侧栏重选 = 重拉当前数据源（reload 自带回顶不聚焦，不抢侧栏焦点）
+                            if (event.index == TAB_INDEX) reload()
                         MainNavigationViewModel.Event.MenuPressed -> scrollToTopAndFocus()
                         else -> Unit
                     }
@@ -230,6 +234,9 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         binding.tabSource.addTab(
             binding.tabSource.newTab().setText(R.string.cctv_vod_source_favorite)
         )
+        // 先按已保存的 source 选中再注册监听：addTab 默认选中第 0 个，若先挂监听
+        // 会把收藏页签的 source 重置成片库（issue#190 切走回来回到片库的根因）。
+        binding.tabSource.getTabAt(if (source == Source.FAVORITE) 1 else 0)?.select()
         binding.tabSource.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
                 val next = if (tab.position == 0) Source.LIBRARY else Source.FAVORITE
@@ -250,9 +257,11 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
                 true
             },
             onNavigateUp = { focusFilterRow() },
-            // 只有两个 tab，左右越界一律消费，避免焦点被几何搜索送去别处
-            onEdgeLeft = { true },
-            onEdgeRight = { true }
+            // 首端 LEFT 回侧栏当前页按钮（影视入口），与 HongguoRankPage 同款；
+            // 末端 RIGHT 仍消费，避免焦点被几何搜索送去别处
+            onEdgeLeft = { mainActivity?.focusSidebarCurrentTab() == true },
+            onEdgeRight = { true },
+            autoSwitchOnFocus = true
         )
     }
 
@@ -291,7 +300,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         CctvVodCategories.ALL.forEachIndexed { index, category ->
             val chip = createChip(category.title) { switchCategory(index) }
             chip.setOnKeyListener { _, keyCode, event ->
-                handleChipKey(keyCode, event, categoryRow = true)
+                handleChipKey(keyCode, event, categoryRow = true, firstInRow = index == 0)
             }
             categoryChips.add(chip)
             binding.layoutCategories.addView(chip)
@@ -306,19 +315,19 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         val specs = listOf(
             FilterSpec(R.string.cctv_vod_filter_genre, CctvVodFilters.GENRES,
                 { filterGenre }, { filterGenre = it }),
-            FilterSpec(R.string.cctv_vod_filter_area, CctvVodFilters.AREAS,
+            FilterSpec(R.string.filter_area, CctvVodFilters.AREAS,
                 { filterArea }, { filterArea = it }),
-            FilterSpec(R.string.cctv_vod_filter_year, CctvVodFilters.years(today),
+            FilterSpec(R.string.filter_year, CctvVodFilters.years(today),
                 { filterYear }, { filterYear = it }),
             FilterSpec(R.string.cctv_vod_filter_letter, CctvVodFilters.LETTERS,
                 { filterLetter }, { filterLetter = it })
         )
-        specs.forEach { spec ->
+        specs.forEachIndexed { index, spec ->
             val chip = createChip(getString(spec.labelRes)) {
                 showFilterDialog(spec.labelRes, spec.options, spec.current(), spec.apply)
             }
             chip.setOnKeyListener { _, keyCode, event ->
-                handleChipKey(keyCode, event, categoryRow = false)
+                handleChipKey(keyCode, event, categoryRow = false, firstInRow = index == 0)
             }
             filterChips.add(chip)
             binding.layoutFilters.addView(chip)
@@ -354,7 +363,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
 
     private fun chipTextColors(): ColorStateList {
         val context = requireContext()
-        val accent = ContextCompat.getColor(context, R.color.colorAccent)
+        val accent = resolveThemedTextColor(context, androidx.appcompat.R.attr.colorAccent, 0xFFBB86FC.toInt())
         val primary = resolveThemeColor(android.R.attr.textColorPrimary)
         val secondary = resolveThemeColor(android.R.attr.textColorSecondary)
         return ColorStateList(
@@ -374,9 +383,18 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         else value.data
     }
 
-    private fun handleChipKey(keyCode: Int, event: KeyEvent, categoryRow: Boolean): Boolean {
+    private fun handleChipKey(
+        keyCode: Int,
+        event: KeyEvent,
+        categoryRow: Boolean,
+        firstInRow: Boolean
+    ): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return false
         return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT ->
+                // 行首 LEFT 回侧栏当前页按钮（影视入口）：放行系统几何搜索会落到垂直更近的
+                // 首页/分区按钮而不是影视；非行首放行，保持行内左移一格
+                if (firstInRow) mainActivity?.focusSidebarCurrentTab() == true else false
             KeyEvent.KEYCODE_DPAD_DOWN ->
                 if (categoryRow) focusFilterRow() else focusSourceTabs()
             KeyEvent.KEYCODE_DPAD_UP ->
@@ -392,8 +410,8 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
     private fun updateFilterLabels() {
         val labels = listOf(
             getString(R.string.cctv_vod_filter_genre) to filterGenre,
-            getString(R.string.cctv_vod_filter_area) to filterArea,
-            getString(R.string.cctv_vod_filter_year) to filterYear,
+            getString(R.string.filter_area) to filterArea,
+            getString(R.string.filter_year) to filterYear,
             getString(R.string.cctv_vod_filter_letter) to filterLetter
         )
         labels.forEachIndexed { index, (label, value) ->
@@ -651,8 +669,35 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
      * 从播放页返回时把焦点放回进入前那张卡片：否则焦点会落在侧边栏或列表首项，
      * 用户要继续挑下一部得重新找位置。
      */
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState?.getBoolean(KEY_SOURCE_FAVORITE, false) == true) {
+            source = Source.FAVORITE
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_SOURCE_FAVORITE, source == Source.FAVORITE)
+    }
+
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (!hidden) syncSourceTabSelection()
+    }
+
+    /** 切走再回来时 TabLayout 可能回到默认第 0 个 tab：按内存中的 source 重新选中（不触发重载）。 */
+    private fun syncSourceTabSelection() {
+        if (view == null) return
+        val index = if (source == Source.FAVORITE) 1 else 0
+        if (binding.tabSource.selectedTabPosition != index) {
+            binding.tabSource.getTabAt(index)?.select()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        syncSourceTabSelection()
         val albumId = lastLaunchedAlbumId ?: return
         lastLaunchedAlbumId = null
         if (view == null) return
@@ -674,10 +719,13 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         }
     }
 
-    override fun focusEntryFromMainTab(): Boolean = focusPrimaryCard() || focusCategoryRow()
+    override fun focusEntryFromMainTab(): Boolean =
+        focusPrimaryCard() || focusCategoryRow() || focusSourceTabs()
 
     override fun focusEntryFromMainTab(anchorView: View?, preferSpatialEntry: Boolean): Boolean {
-        return focusPrimaryCard()
+        // 收藏页签可能为空（无卡片可聚焦）：逐级退回子分类行 / 片库·收藏页签，
+        // 保证从侧栏 RIGHT 回来时焦点一定落在本页可操作区域（issue#190 6）
+        return focusPrimaryCard() || focusCategoryRow() || focusSourceTabs()
     }
 
     override fun onBackPressed(): Boolean {
@@ -715,6 +763,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         /** 筛选行里「首字母」chip 的位置（类型/地区/年份/首字母）。 */
         private const val LETTER_FILTER_INDEX = 3
         private const val DISABLED_ALPHA = 0.4f
+        private const val KEY_SOURCE_FAVORITE = "cctv_vod_source_favorite"
 
         fun newInstance(): CctvVodFragment = CctvVodFragment()
     }

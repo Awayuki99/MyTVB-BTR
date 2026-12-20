@@ -9,8 +9,10 @@ import androidx.appcompat.app.AppCompatDialog
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.RecyclerView
 import com.mytvb.R
+import com.mytvb.core.ui.base.isPortraitScreen
 import com.mytvb.core.ui.decoration.GridSpacingItemDecoration
 import com.mytvb.core.ui.focus.RecyclerViewLoadMoreFocusController
+import com.mytvb.core.ui.focus.dispatchNavKeyWithSound
 import com.mytvb.core.ui.layout.WrapContentGridLayoutManager
 import com.mytvb.databinding.DialogMyFollowingBinding
 import com.mytvb.model.series.SeriesModel
@@ -93,12 +95,13 @@ class MyFollowingDialog(
                 false
             }
         }
-        binding.recyclerView.layoutManager = WrapContentGridLayoutManager(context, SPAN_COUNT)
+        val spanCount = if (context.resources.isPortraitScreen()) 2 else SPAN_COUNT
+        binding.recyclerView.layoutManager = WrapContentGridLayoutManager(context, spanCount)
         binding.recyclerView.adapter = adapter
         binding.recyclerView.itemAnimator = null
         if (binding.recyclerView.itemDecorationCount == 0) {
             binding.recyclerView.addItemDecoration(
-                GridSpacingItemDecoration(SPAN_COUNT, context.resources.getDimensionPixelSize(R.dimen.px20), true)
+                GridSpacingItemDecoration(spanCount, context.resources.getDimensionPixelSize(R.dimen.px20), true)
             )
         }
         binding.recyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
@@ -226,6 +229,11 @@ class MyFollowingDialog(
         loadMoreFocusController = null
         scope.cancel()
         super.dismiss()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 方向键移动焦点成功时播导航音（公共分发器，super 返回值原样透传）
+        return window.dispatchNavKeyWithSound(event) { super.dispatchKeyEvent(event) }
     }
 
 }

@@ -31,17 +31,20 @@
             android:src="@drawable/ic_back"
             android:contentDescription="@string/back"/>
         <TextClock
-            android:textSize="@dimen/px50"
+            android:textSize="@dimen/clockPillTextSize"
             android:textStyle="bold"
             android:textColor="@color/white"
             android:layout_gravity="end|top"
             android:id="@+id/text_clock"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:background="@drawable/clock_pill_on_video"
+            android:paddingStart="@dimen/clockPillPaddingH"
+            android:paddingEnd="@dimen/clockPillPaddingH"
+            android:paddingTop="@dimen/clockPillPaddingV"
+            android:paddingBottom="@dimen/clockPillPaddingV"
             android:layout_marginTop="@dimen/px8"
-            android:layout_marginEnd="@dimen/px20"
-            android:shadowColor="@color/black"
-            android:shadowRadius="7"/>
+            android:layout_marginEnd="@dimen/px20"/>
     </FrameLayout>
     <androidx.constraintlayout.widget.ConstraintLayout
         android:layout_gravity="bottom"
@@ -78,9 +81,10 @@
                 android:shadowDy="1.3"
                 android:shadowRadius="1.6"
                 app:layout_constraintTop_toTopOf="parent"/>
+            <!-- 控制栏浮层恒深底,详细信息行恒白;原 ?attr/textColorPrimary 白/粉主题解析成黑字看不清(issue#176) -->
             <TextView
                 android:textSize="@dimen/px28"
-                android:textColor="@color/textColor"
+                android:textColor="@color/white"
                 android:ellipsize="marquee"
                 android:id="@+id/text_sub_title"
                 android:layout_width="match_parent"
@@ -476,7 +480,7 @@
             android:paddingStart="@dimen/px10"
             android:paddingEnd="@dimen/px10"
             app:layout_constraintBottom_toBottomOf="@+id/view_bottom_controller"
-            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintEnd_toStartOf="@+id/button_fullscreen"
             app:layout_constraintTop_toTopOf="@+id/view_bottom_controller">
             <TextView
                 android:textSize="@dimen/px35"
@@ -490,5 +494,20 @@
                 android:id="@+id/exo_duration"
                 style="@style/ExoStyledControls.TimeText.Duration"/>
         </LinearLayout>
+        <!-- 手动横竖屏全屏切换按钮：仅竖屏模式下由 PortraitPlayerHalfScreenController 显示，横屏模式恒 GONE -->
+        <com.mytvb.feature.player.view.PlayerControlButton
+            android:id="@+id/button_fullscreen"
+            android:background="@drawable/cell_background"
+            android:padding="@dimen/px18"
+            android:focusable="true"
+            android:clickable="true"
+            android:visibility="gone"
+            android:layout_width="@dimen/px80"
+            android:layout_height="@dimen/px80"
+            android:src="@drawable/ic_fullscreen_enter"
+            android:contentDescription="@string/player_fullscreen_toggle"
+            app:layout_constraintBottom_toBottomOf="@+id/view_bottom_controller"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintTop_toTopOf="@+id/view_bottom_controller"/>
     </androidx.constraintlayout.widget.ConstraintLayout>
 </merge>

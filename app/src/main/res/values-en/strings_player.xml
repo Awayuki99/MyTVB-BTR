@@ -23,9 +23,12 @@
     <string name="player_risk_control_hint">Account under risk control. Complete verification in Settings.</string>
     <string name="player_minor_protection_blocked">Teen mode blocked this video</string>
 
+    <!-- Player: charge-exclusive hints (issue#152) -->
+    <string name="player_charge_exclusive_hint">Charge-exclusive video. Charge to unlock full playback.</string>
+    <string name="player_charge_ended_hint">Preview ended. Charge to continue watching.</string>
+
     <!-- Player: recommendations / autoplay / episodes -->
     <string name="player_loading_recommendations">Loading recommendations...</string>
-    <string name="player_no_recommendation">No recommendations for this video</string>
     <string name="player_repeat_mode_one">Repeat one</string>
     <string name="player_repeat_mode_all">Play in order</string>
     <string name="player_no_episodes_toast">No episodes available</string>
@@ -44,6 +47,11 @@
     <!-- Player: SponsorBlock segments -->
     <string name="player_skip_segment_toast_format">Skipped: %1$s</string>
     <string name="player_mute_segment_toast_format">Muted: %1$s</string>
+    <!-- Network stall hint (issue#114): hint only, no CDN rotation -->
+    <string name="player_network_stall_hint">Slow network, consider lowering quality</string>
+    <!-- Video decoder stall (frame heartbeat): rebuild decoder / quota exhausted, hint only -->
+    <string name="player_frame_stall_recovering">Video froze. Recovering automatically</string>
+    <string name="player_frame_stall_give_up">Video keeps freezing. Switch codec or re-enter playback</string>
     <string name="player_sponsor_category_sponsor">Sponsor</string>
     <string name="player_sponsor_category_intro">Intro</string>
     <!-- Official intro/outro (pgc playurl clip_info_list) -->
@@ -114,6 +122,7 @@
     <string name="player_comment_loading">Loading…</string>
     <string name="player_comment_empty">No comments yet</string>
     <string name="player_comment_load_failed">Failed to load comments</string>
+    <string name="player_comment_rate_limited">Too many requests, retrying shortly</string>
     <string name="player_comment_thread_empty">No replies yet</string>
     <string name="player_comment_thread_title">Comment Details</string>
     <string name="player_comment_thread_section">Related Replies</string>

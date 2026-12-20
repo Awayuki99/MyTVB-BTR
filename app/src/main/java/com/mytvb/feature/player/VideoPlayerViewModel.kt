@@ -51,9 +51,12 @@ import com.mytvb.core.ui.base.AppToast
 import com.mytvb.feature.player.cache.PlayerMediaCache
 import com.mytvb.network.cookie.CookieManager
 import com.mytvb.repository.UserRepository
+import com.mytvb.feature.player.settings.AfterPlayMode
 import com.mytvb.feature.player.settings.PlayerSettings
 import com.mytvb.feature.player.settings.PlayerSettingsStore
 import com.mytvb.feature.player.btr.BtrCdnResolver
+import com.mytvb.feature.player.settings.ResumePlaybackMode
+import com.mytvb.feature.player.settings.SubtitleDefaultMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -103,8 +106,16 @@ class VideoPlayerViewModel(
         private const val TAG = "VideoPlayerViewModel"
         private const val FIRST_FRAME_DEFERRED_WORK_DELAY_MS = 250L
         private const val FIRST_FRAME_SPONSOR_LOAD_DELAY_MS = 1_500L
-        // 起播首帧看门狗：prepare 后超过该时长仍未 READY 即判定首帧超时，提前触发换线。
+        // 起播首帧看门狗：prepare 后超过该时长仍未 READY，进入首帧超时判定（先判因再决定是否换线）。
         private const val FIRST_FRAME_WATCHDOG_TIMEOUT_MS = 2_500L
+        // 判因：缓冲前方已有这么多数据却还没出首帧 = 数据侧没问题，是解码/初始化慢。
+        private const val FIRST_FRAME_ENOUGH_BUFFERED_MS = 1_500L
+        // 判因：已 open 的流在该窗口内仍有新字节到达 = 数据在流动，不是断粮。
+        private const val FIRST_FRAME_DATA_FLOW_WINDOW_MS = 1_000L
+        // 判因为"数据正常"时顺延复查，最长等到该时长；仍未出首帧才按线路问题换线
+        //（峰米 4K AV1 续播首帧 render 2.2s，2.5s 一刀切会把它掐掉并陷入换线死循环）。
+        private const val FIRST_FRAME_RECHECK_INTERVAL_MS = 1_000L
+        private const val FIRST_FRAME_MAX_WAIT_MS = 8_000L
         private const val ONLINE_WATCHING_REFRESH_MS = 60_000L
         private const val ONLINE_WATCHING_TICK_MS = 1_000L
 
@@ -161,6 +172,34 @@ class VideoPlayerViewModel(
             return cached
         }
 
+        /**
+         * fallback 换源后抹掉复用缓存里的无缝目录：缓存条目记录的 mediaSource/catalog 是
+         * prepare 时的多档源，换源后已与 player 实际（单 representation 源）不符，若不抹掉，
+         * zero-overhead 复用会把过期目录恢复进 VM，切档再次静默失败。
+         */
+        @Synchronized
+        internal fun invalidateCachedSeamlessCatalog(bvid: String?, cid: Long) {
+            val key = cachePlaybackKey(bvid, cid)
+            val cached = cachedPlaybacks[key] ?: return
+            if (cached.seamlessCatalog == null) return
+            cachedPlaybacks[key] = cached.copy(seamlessCatalog = null)
+        }
+
+        /**
+         * 无缝切档后回写复用缓存快照的档位：快照在 prepare 时写入，播放中切档若不回写，
+         * 快速重进会恢复起播档而非用户最后选择的档（zero-overhead 复用读取此快照）。
+         */
+        @Synchronized
+        internal fun updateCachedSelectionQuality(bvid: String?, cid: Long, qualityId: Int) {
+            val key = cachePlaybackKey(bvid, cid)
+            val cached = cachedPlaybacks[key] ?: return
+            val snapshot = cached.selectionSnapshot
+            if (snapshot.selectedQualityId == qualityId) return
+            cachedPlaybacks[key] = cached.copy(
+                selectionSnapshot = snapshot.copy(selectedQualityId = qualityId)
+            )
+        }
+
         @UnstableApi
         @Synchronized
         internal fun putCachedPlayback(
@@ -213,6 +252,35 @@ class VideoPlayerViewModel(
                 }
             }
         }
+
+        // 进程级播放 client（跨 VM 实例共享单例）：cachedPlaybacks 缓存的 mediaSource 会长期持有
+        // DataSource.Factory 链直至本 client，若 DNS lambda 捕获 VM 实例，会把 VM 连同捕获 Activity
+        // 的回调一起牵成静态泄漏（heap dump 实证）。故提升到 companion、按进程设置（ipv4_only）取值，
+        // DNS 判定与回退逻辑保持不变。
+        private val ipv4OnlyEnabled: () -> Boolean = {
+            catchingRequest { KoinPlatform.getKoin().get<AppSettingsDataStore>() }
+                .getOrNull()
+                ?.getCachedString("ipv4_only") != "关"
+        }
+        private val playerOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dispatcher(com.mytvb.feature.player.btr.BtrHttpDispatcher.create())
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .connectionPool(okhttp3.ConnectionPool(5, 30, TimeUnit.SECONDS))
+                .dns(object : okhttp3.Dns {
+                    override fun lookup(hostname: String): List<java.net.InetAddress> {
+                        val host = hostname.trim()
+                        if (host.isBlank()) throw java.net.UnknownHostException("hostname is blank")
+                        val addresses = okhttp3.Dns.SYSTEM.lookup(host)
+                        if (!ipv4OnlyEnabled()) return addresses
+                        val ipv4 = addresses.filterIsInstance<java.net.Inet4Address>()
+                        if (ipv4.isNotEmpty()) return ipv4
+                        throw java.net.UnknownHostException("No IPv4 address for $host")
+                    }
+                })
+                .build()
+        }
     }
 
     data class PlayableEpisode(
@@ -229,6 +297,11 @@ class VideoPlayerViewModel(
         val playCount: Long = 0L,
         val danmakuCount: Long = 0L,
         val duration: Long = 0L,
+        // 合集面板「稿件卡片」与「分P宫格」两级标题（issue#190 3-4）：
+        // archiveTitle = 卡片主标题（稿件名），pageTitle = 分P短名（单P为空）。
+        val archiveTitle: String = title,
+        val pageTitle: String = "",
+        val pageNo: Int = 0,
         val source: EpisodeCatalogSource = EpisodeCatalogSource.PAGES
     )
 
@@ -254,7 +327,10 @@ class VideoPlayerViewModel(
     )
 
     data class ResumeProgressHint(
-        val targetPositionMs: Long
+        val targetPositionMs: Long,
+        // 静默恢复档（设置"开启但不提示"）：只做起播位置兜底校验，不显示提示条，
+        // BACK 键不再有「从头播放」窗口（isResumeHintActive 恒 false）。
+        val silent: Boolean = false
     )
 
     internal data class PlayRequestIdentity(
@@ -329,33 +405,17 @@ class VideoPlayerViewModel(
     }
 
     private fun publishResumeHint(positionMs: Long) {
-        _resumeHint.value = ResumeProgressHint(targetPositionMs = positionMs)
+        _resumeHint.value = ResumeProgressHint(
+            targetPositionMs = positionMs,
+            silent = currentSettings.resumeMode == ResumePlaybackMode.ON_SILENT
+        )
     }
 
     private val gson = GsonHolder.DEFAULT
     private val appContext = context.applicationContext
-    private val ipv4OnlyEnabled: () -> Boolean = {
-        catchingRequest { KoinPlatform.getKoin().get<AppSettingsDataStore>() }
-            .getOrNull()
-            ?.getCachedString("ipv4_only") != "关"
-    }
-    private val playerOkHttpClient = OkHttpClient.Builder()
-        .dispatcher(com.mytvb.feature.player.btr.BtrHttpDispatcher.create())
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .connectionPool(okhttp3.ConnectionPool(5, 30, TimeUnit.SECONDS))
-        .dns(object : okhttp3.Dns {
-            override fun lookup(hostname: String): List<java.net.InetAddress> {
-                val host = hostname.trim()
-                if (host.isBlank()) throw java.net.UnknownHostException("hostname is blank")
-                val addresses = okhttp3.Dns.SYSTEM.lookup(host)
-                if (!ipv4OnlyEnabled()) return addresses
-                val ipv4 = addresses.filterIsInstance<java.net.Inet4Address>()
-                if (ipv4.isNotEmpty()) return ipv4
-                throw java.net.UnknownHostException("No IPv4 address for $host")
-            }
-        })
-        .build()
+    // playerOkHttpClient（含 ipv4_only 判定）已提升为 companion 单例：原先 DNS lambda 经实例属性
+    // ipv4OnlyEnabled 捕获 VM this，被 cachedPlaybacks 静态缓存链持有后连坐 Activity
+    // （见 companion 尾部注释）。
     private val upstreamDataSourceFactory = OkHttpDataSource.Factory(playerOkHttpClient)
         .setUserAgent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -363,7 +423,8 @@ class VideoPlayerViewModel(
         )
         .setDefaultRequestProperties(
             mapOf(
-                "Origin" to "https://www.bilibili.com",
+                // 刻意不带 Origin：blbl 同款口径（PC UA + Referer、无 Origin）——
+                // 部分 B 站 CDN 对带 Origin 的媒体请求 403/限速，表现为播放中卡顿。
                 "Referer" to "https://www.bilibili.com"
             )
         )
@@ -412,6 +473,11 @@ class VideoPlayerViewModel(
     private var currentSeamlessCatalog: SeamlessQualityCatalog? = null
     // 无缝会话当前生效的编码（初始=目录初始值；渲染器回读真实值后更新，见 onSeamlessVideoTrackChanged）。
     private var currentSeamlessCodec: VideoCodecEnum? = null
+    // 无缝源真实挂载标志。catalog 只描述"最后一次构建的目录"，fallback 换源（首帧超时/卡顿/错误
+    // 换线）会把 player 上的源换成单 representation 直链而目录残留——selectVideoQuality 必须以本标志
+    // 确认源仍在线，否则 setTarget 后无人应用，切档被静默吞掉（issue 现场：首帧超时换 bcache 直链后
+    // 切 360P 无效，UI 已切实际仍 4K）。
+    private var seamlessSourceAttached: Boolean = false
     private val seamlessQualitySwitchEnabled: Boolean
         get() = com.mytvb.feature.player.settings.PlayerSettingsStore
             .load(appContext).seamlessQualitySwitch
@@ -491,6 +557,12 @@ class VideoPlayerViewModel(
 
     /** 官方片头片尾：playinfo 就绪时暂存（开关关闭即清空），真正装载见 [applyPendingOfficialClips]。 */
     private fun applyOfficialClips(cid: Long, playInfo: PlayInfoModel) {
+        AppLog.i(
+            TAG,
+            "official_clips apply cid=$cid enabled=${currentSettings.skipOfficialOpEd} " +
+                "preview=$isPreviewPlayback raw=${playInfo.clipInfoList?.size ?: -1} " +
+                "duration=${playInfo.timeLength} from=${playInfo.from}"
+        )
         if (!currentSettings.skipOfficialOpEd) {
             pendingOfficialClips = emptyList()
             pendingOfficialClipsCid = 0L
@@ -510,6 +582,11 @@ class VideoPlayerViewModel(
 
     /** 首帧后装载官方片头片尾片段；cid 不匹配（预载的下一集）保持不动。 */
     private fun applyPendingOfficialClips(cid: Long) {
+        AppLog.i(
+            TAG,
+            "official_clips apply_pending cid=$cid pendingCid=$pendingOfficialClipsCid " +
+                "pending=${pendingOfficialClips.size}"
+        )
         if (pendingOfficialClipsCid <= 0L || pendingOfficialClipsCid != cid) return
         officialClipUseCase.loadSegments(pendingOfficialClips)
         officialClipsCid = cid
@@ -606,6 +683,16 @@ class VideoPlayerViewModel(
     private var interactionLoadingEdgeId: Long = -1L
     private var isSteinsGateVideo = false
 
+    /**
+     * 当前视频是否为充电专属且未解锁（详情 is_upower_exclusive=true 且 is_upower_play=false）。
+     * 未解锁时 playurl 只下发试看片段，完整时长≫试看长度，ENDED 即试看到点。
+     * 跟随各详情应用点刷新，换到普通/PGC 视频自动复位；same-video replay 跳过详情时
+     * 沿用上一会话值（同一视频充电状态不会中途变化）。详情接口实测下发该字段
+     * （推荐/历史接口不下发，issue#152）。
+     */
+    var isChargeExclusiveTrial: Boolean = false
+        private set
+
     fun getInteractionEngine(): InteractionEngine = interactionEngine
 
     val dmMaskRepository = DmMaskRepository()
@@ -659,6 +746,17 @@ class VideoPlayerViewModel(
     private var currentSettings: PlayerSettings = PlayerSettingsStore.load(appContext)
     init {
         BtrCdnResolver.enabled = currentSettings.btrEnabled
+    }
+
+    /** 自定义快捷键切换空降助手：即时更新内存设置让当前视频立即生效，落盘由调用方完成。 */
+    fun updateSponsorBlockEnabled(enabled: Boolean) {
+        currentSettings = currentSettings.copy(sponsorBlockEnabled = enabled)
+    }
+
+    /** 自定义快捷键切换字幕三态：更新内存设置并即时应用到当前视频，落盘由调用方完成。 */
+    fun applySubtitleModeNow(mode: SubtitleDefaultMode) {
+        currentSettings = currentSettings.copy(subtitleDefaultMode = mode)
+        subtitleController.applyModeNow(mode)
     }
     private val heartbeatReporter = PlaybackHeartbeatReporter(
         apiService = apiService,
@@ -760,6 +858,8 @@ class VideoPlayerViewModel(
             this@VideoPlayerViewModel.currentCdnStates = states
         }
 
+        override fun isFirstFrameRendered(): Boolean = this@VideoPlayerViewModel.cdnSessionReadyRecorded
+
         // ===== VM 私有方法转发 =====
         override fun currentPlayRequestIdentity(): PlayRequestIdentity? =
             this@VideoPlayerViewModel.currentPlayRequestIdentity()
@@ -770,6 +870,24 @@ class VideoPlayerViewModel(
 
         // ===== UI/派发写 =====
         override fun emitPlaybackRequest(request: PlaybackRequest) {
+            // 本回调仅 PlaybackFallbackController 换源时调用（加载主链 applyPreparedPlayback 直接
+            // 赋值 _playbackRequest，不经此处）。fallback 派发的源（换CDN/切编码）是单 representation
+            // 源而非多档 seamless MPD：必须同步失效 VM 目录/挂载标志/全局 target/复用缓存四处无缝
+            // 状态——否则 selectVideoQuality 误判可无缝切换 → setTarget 后无人应用 → 切档静默失败；
+            // warm reuse 也会把缓存里的过期目录恢复回来继续误导。
+            if (this@VideoPlayerViewModel.currentSeamlessCatalog != null ||
+                SeamlessQualitySelector.targetQn() > 0
+            ) {
+                AppLog.w(
+                    "SeamlessQuality",
+                    "seamless state dropped: fallback dispatched non-seamless source cid=${request.cid}"
+                )
+            }
+            this@VideoPlayerViewModel.currentSeamlessCatalog = null
+            this@VideoPlayerViewModel.currentSeamlessCodec = null
+            this@VideoPlayerViewModel.seamlessSourceAttached = false
+            SeamlessQualitySelector.clearTarget()
+            invalidateCachedSeamlessCatalog(request.bvid, request.cid)
             _playbackRequest.value = request
             armFirstFrameWatchdog(request)
         }
@@ -840,9 +958,13 @@ class VideoPlayerViewModel(
     private var firstFrameWatchdogJob: Job? = null
     // 武装时刻的起播位置快照：仅当宿主实时位置不可用（未挂 provider 或 player 未起播=0）时回退使用。
     private var armedWatchdogResumePositionMs: Long = 0L
-    // 宿主提供的实时播放位置：看门狗到点时读取，避免用武装时刻快照作废用户起播期的 seek
-    // （新视频 seekPositionMs=0，用户已快进到中段时按快照换线重建=从头播放）。
-    var livePlaybackPositionProvider: (() -> Long)? = null
+    // 诊断与判因共用：宿主提供的实时播放状态快照，未挂或 player 已释放时返回 null。
+    // 首帧看门狗到点时用其中的缓冲水位判断"起播慢是不是线路的锅"（数据够而首帧未出 =
+    // 解码/初始化慢，换线无益）；rebuffer 日志用它带出实时缓冲水位与加载状态。
+    internal var livePlaybackDiagProvider: (() -> PlaybackDiag?)? = null
+    // 上次无缝切档（用户发起且实际生效）的时刻：切档会丢弃旧档队列只留 1.5s，其后的
+    // BUFFERING 不是线路的锅，但三判据救援不区分原因。诊断日志据此算「距切档多久」。
+    private var lastSeamlessSwitchAtElapsedMs = 0L
     // 本播放会话（当前 MediaSource）是否已记过 READY 健康分；同时用于区分起播与播放中途 rebuffer。
     private var cdnSessionReadyRecorded: Boolean = false
     private var preloadedPlayback: PreloadedPlayback? = null
@@ -939,22 +1061,26 @@ class VideoPlayerViewModel(
                 // 「显示观看人数」关闭时不显示：清空并跳过拉取（读内存缓存单键，设置变更即时感知）。
                 val watchingEnabled =
                     appSettings.getCachedString(PlayerSettingsStore.KEY_SHOW_ONLINE_WATCHING) != "关"
-                if (bvid.isNullOrBlank() || cid <= 0L || !watchingEnabled) {
+                // 番剧/影视分集优先取自 pgc/web/season/section（不下发 bvid），入口 bvid 恒空；
+                // 与空降助手同款 aid 本地换算兜底（见 prepareDeferredSponsorLoad），否则全程不拉取。
+                val effectiveBvid = bvid?.takeIf { it.isNotBlank() }
+                    ?: currentAid?.takeIf { it > 0L }?.let { AvToBv.convert(it) }
+                if (effectiveBvid == null || cid <= 0L || !watchingEnabled) {
                     if (lastKey != null) {
                         lastKey = null
                         _onlineWatching.value = null
                     }
                 } else {
-                    val key = "$bvid#$cid"
+                    val key = "$effectiveBvid#$cid"
                     val now = SystemClock.elapsedRealtime()
                     if (key != lastKey) {
                         lastKey = key
                         _onlineWatching.value = null
                         lastFetchMs = now
-                        fetchOnlineWatching(bvid, cid)
+                        fetchOnlineWatching(effectiveBvid, cid)
                     } else if (now - lastFetchMs >= ONLINE_WATCHING_REFRESH_MS) {
                         lastFetchMs = now
-                        fetchOnlineWatching(bvid, cid)
+                        fetchOnlineWatching(effectiveBvid, cid)
                     }
                 }
                 delay(ONLINE_WATCHING_TICK_MS)
@@ -1058,6 +1184,10 @@ class VideoPlayerViewModel(
         currentSeasonType = 0
         pendingSeekPositionMs = seekPositionMs.coerceAtLeast(0L)
         pendingPlayWhenReady = true
+        // 新会话入口立刻清展示进度：换源完成前池里的 player 还挂着上个视频的源，
+        // 常驻细进度条/章节条若继续用旧 position+duration 会先闪一帧上个视频的进度，
+        // 直到新源挂载才跳正。宿主 UI 由 currentPosition/duration collector 同步刷新。
+        resetPlaybackProgress()
         launchStartEpisodeIndex = startEpisodeIndex
         activeRequestSession = com.mytvb.network.session.RequestSessionScope.capture()
         val loadGeneration = ++videoLoadGeneration
@@ -1127,7 +1257,8 @@ class VideoPlayerViewModel(
             _videoCodecs.value = emptyList()
             _selectedVideoCodec.value = null
             try {
-                val effectivePreferLastPlayTime = preferLastPlayTime ?: currentSettings.resumePlayback
+                val effectivePreferLastPlayTime = preferLastPlayTime ?:
+                    (currentSettings.resumeMode != ResumePlaybackMode.OFF)
                 if (isPgcPlayback()) {
                     loadPgcVideoInfo(
                         preferLastPlayTime = effectivePreferLastPlayTime,
@@ -1149,12 +1280,13 @@ class VideoPlayerViewModel(
         }
     }
 
-    fun playPrevious() {
+    fun playPrevious(): PlayableEpisode? {
         val episodes = _episodes.value
         val targetIndex = _selectedEpisodeIndex.value - 1
         if (targetIndex in episodes.indices) {
-            playEpisode(targetIndex)
+            return playEpisode(targetIndex)
         }
+        return null
     }
 
     fun hasPreviousEpisode(): Boolean {
@@ -1162,12 +1294,13 @@ class VideoPlayerViewModel(
         return previousIndex in _episodes.value.indices
     }
 
-    fun playNext(preferLastPlayTime: Boolean = true) {
+    fun playNext(preferLastPlayTime: Boolean = true): PlayableEpisode? {
         val episodes = _episodes.value
         val targetIndex = _selectedEpisodeIndex.value + 1
         if (targetIndex in episodes.indices) {
-            playEpisode(targetIndex, preferLastPlayTime = preferLastPlayTime)
+            return playEpisode(targetIndex, preferLastPlayTime = preferLastPlayTime)
         }
+        return null
     }
 
     fun hasNextEpisode(): Boolean {
@@ -1181,8 +1314,27 @@ class VideoPlayerViewModel(
         return _episodes.value.getOrNull(nextIndex)
     }
 
-    fun playEpisode(index: Int, preferLastPlayTime: Boolean = true) {
-        val episode = _episodes.value.getOrNull(index) ?: return
+    /**
+     * 播放选集目录里的第 [index] 集。
+     * 返回实际切换目标（供宿主登记 currentVideo，见 PlayerSessionCoordinator.updateCurrentEpisode）；
+     * index 非法或无法切换时返回 null。
+     */
+    fun playEpisode(index: Int, preferLastPlayTime: Boolean = true): PlayableEpisode? {
+        val episode = _episodes.value.getOrNull(index) ?: return null
+        // [诊断] issue#112：切集入口快照——记录切集前 pendingSeek/VM 会话身份与 player 实际挂载身份
+        AppLog.i(
+            TAG,
+                "episode_switch_enter index=$index cid=${episode.cid} bvid=${episode.bvid} aid=${episode.aid} " +
+                "preferLast=$preferLastPlayTime pendingSeek=${pendingSeekPositionMs}ms " +
+                "vmCid=$currentCid vmBvid=$currentBvid attached=${PlayerInstancePool.attachedSourceKeyDescription()}"
+        )
+        // 同一集重复点选：就地重走 loadPlayUrl 会经 resetForPlaybackStart 清空弹幕引擎，
+        // 而 applyPreparedPlayback 的弹幕重载门控按 cid 去重（cid 未变不重发），弹幕会
+        // 永久消失。直接短路返回，宿主重复登记同一集幂等。
+        if (episode.cid != 0L && episode.cid == currentCid && (episode.bvid.isBlank() || episode.bvid == currentBvid)) {
+            AppLog.i(TAG, "episode_switch_skip index=$index cid=${episode.cid} reason=same_episode")
+            return episode
+        }
         reportPlaybackHeartbeat(force = true)
         savePlayerSnapshot()
         val targetBvid = episode.bvid.takeIf { it.isNotBlank() }
@@ -1202,7 +1354,7 @@ class VideoPlayerViewModel(
                 epId = targetEpId ?: 0L,
                 preferLastPlayTime = preferLastPlayTime
             )
-            return
+            return episode
         }
         if (
             !isPgcPlayback() &&
@@ -1215,15 +1367,22 @@ class VideoPlayerViewModel(
                 cid = episode.cid,
                 preferLastPlayTime = preferLastPlayTime
             )
-            return
+            return episode
         }
         _selectedEpisodeIndex.value = index
         pendingSeekPositionMs = 0L
         pendingPlayWhenReady = true
+        // 就地切集同一套：新集换源前 player 仍挂旧集，常驻进度条先用旧集 position 画比例
+        // 会「先显示上一集进度再跳正」，入口处先清零。
+        resetPlaybackProgress()
         didApplyLastPlayPosition = false
         currentCid = episode.cid
         currentAid = episode.aid.takeIf { it > 0 } ?: currentAid
-        currentBvid = episode.bvid.takeIf { it.isNotBlank() } ?: targetBvid ?: currentBvid.orEmpty()
+        // PGC 各集 bvid 互不相同：本集条目缺 bvid 时不能继承上一集（旧稿件号配新集 cid，
+        // 会让连播预载与切集的 identity 永远不相等、预载被丢弃重来）。UGC 同稿件分 P
+        // 共用同一 bvid，仍沿用当前值。
+        currentBvid = episode.bvid.takeIf { it.isNotBlank() }
+            ?: if (isPgcPlayback()) null else currentBvid.orEmpty()
         currentSeasonId = targetSeasonId ?: currentSeasonId
         currentEpId = targetEpId ?: currentEpId
         subtitleController.resetSession()
@@ -1253,11 +1412,15 @@ class VideoPlayerViewModel(
         _error.value = null
         clearPreloadedPlaybackIfDifferent(currentPlayRequestIdentity(), cancelJob = false)
         loadPlayUrl(preferLastPlayTime = preferLastPlayTime)
+        return episode
     }
 
     fun playRelatedVideo(video: VideoModel, preferLastPlayTime: Boolean = true) {
         val targetAid = video.aid.takeIf { it > 0L } ?: currentAid
-        val targetBvid = video.bvid.takeIf { it.isNotBlank() } ?: currentBvid
+        // 目标 bvid 只取条目自带值，不回退 currentBvid：APP 端推荐流条目 bvid 有意留空，
+        // 回退会把「下一个视频」的 detail 定位到「上一个视频」的稿件上（bvid 优先于 aid），
+        // 上下滑永远切到同一个稿件（issue#164）；bvid 留空走 view?aid= 解析链取真实稿件
+        val targetBvid = video.bvid.takeIf { it.isNotBlank() }
         val targetSeasonId = video.playbackSeasonId.takeIf { it > 0L }
         val targetEpId = video.playbackEpId.takeIf { it > 0L }
         if (targetAid == null && targetBvid.isNullOrBlank() && targetEpId == null && targetSeasonId == null) {
@@ -1290,6 +1453,8 @@ class VideoPlayerViewModel(
         currentCid = cid
         pendingSeekPositionMs = 0L
         pendingPlayWhenReady = true
+        // 换剧情节点等同换源：旧节点进度不能在常驻条上先画一帧。
+        resetPlaybackProgress()
         didApplyLastPlayPosition = false
         currentSeasonId = null
         currentEpId = null
@@ -1328,10 +1493,15 @@ class VideoPlayerViewModel(
         // 只改 TrackSelection 目标并丢弃旧档缓冲，不重建 MediaSource、不黑屏不重seek。
         val catalog = currentSeamlessCatalog
         val codec = currentSeamlessCodec
-        if (catalog != null && codec != null && catalog.hasTrack(quality.id, codec)) {
+        // 双闸门：目录非空且源真实挂载（seamlessSourceAttached，fallback 换源会同步置 false）。
+        // 缺任一条件都走下方重建路径——宁可短暂黑屏重 seek，也不能 setTarget 后无人应用静默吞掉切换。
+        if (catalog != null && codec != null && seamlessSourceAttached && catalog.hasTrack(quality.id, codec)) {
             capturePlaybackSnapshot(currentPositionMs, playWhenReady)
             SeamlessQualitySelector.setTarget(quality.id, codec.id)
+            lastSeamlessSwitchAtElapsedMs = SystemClock.elapsedRealtime()
             currentDashSession = currentDashSession?.copy(actualQualityId = quality.id)
+            // 回写复用缓存快照档位：否则快速重进会恢复起播档而非用户刚选的档。
+            updateCachedSelectionQuality(currentBvid, currentCid, quality.id)
             AppLog.i(
                 TAG,
                 "seamless quality switch qn=${quality.id} codec=${codec.id} " +
@@ -1377,6 +1547,8 @@ class VideoPlayerViewModel(
         if (currentSeamlessCatalog == null) return
         val codec = VideoCodecEnum.fromId(codecid)
         currentSeamlessCodec = codec
+        // 诊断：实际生效的档位回调（初始挂载与切档都会到这），刷新切档时刻
+        lastSeamlessSwitchAtElapsedMs = SystemClock.elapsedRealtime()
         if (qn > 0) {
             currentDashSession = currentDashSession?.copy(actualQualityId = qn, actualCodec = codec)
             val selected = _selectedQuality.value
@@ -1464,18 +1636,34 @@ class VideoPlayerViewModel(
 
 
 
+    /**
+     * 写入播放进度。
+     *
+     * @return true 表示进度属于当前会话并已写入；false 表示被播放器挂载源归属校验丢弃
+     *         （换源完成前旧源还在播，这条位置属于上一个视频）。宿主据此决定是否刷新
+     *         常驻进度条，否则新视频打开瞬间会先画出上个视频的进度。
+     */
     fun updatePlaybackPosition(
         positionMs: Long,
         durationMs: Long,
         publishProgressState: Boolean = true
-    ) {
+    ): Boolean {
         // 跨视频进度隔离：复用的 player 实例在换源前可能还挂着上一个视频的源与位置
         // （softDetach 只 stop 不清 position）。VM 会话 cid 与 player 实际挂载 cid 不
         // 一致时，这里的 positionMs 属于上一个视频——写入会污染 pendingSeekPositionMs
         // （新视频起播被续播到上个视频的退出位置）与 _currentPosition（心跳把假进度
         // 错报给新视频，污染服务端历史）。cid 尚未确定（detail 未返回）时同样丢弃。
         if (!PlayerInstancePool.isAttachedCid(currentCid)) {
-            return
+            // 排障锚点：常驻进度条排查「先显示上个视频进度」时看这条——只要换源窗口内
+            // 出现 stale_source，就说明 player 还挂着旧源，UI 不应采纳该 position。
+            if (publishProgressState) {
+                AppLog.d(
+                    TAG,
+                    "playback_progress_dropped stale_source cid=$currentCid pos=${positionMs}ms " +
+                        "dur=${durationMs}ms attached=${PlayerInstancePool.attachedSourceKeyDescription()}"
+                )
+            }
+            return false
         }
         val sanitizedPositionMs = positionMs.coerceAtLeast(0L)
         val sanitizedDurationMs = durationMs.takeIf { it > 0L } ?: 0L
@@ -1495,6 +1683,7 @@ class VideoPlayerViewModel(
         // 弹幕分段同步：检测 seek 跳变并补齐目标位置弹幕，同时更新 lastSync 和加载分段。
         // 整体由 controller 封装，pendingSeekPositionMs 已在上方写入。
         danmakuController.onPositionChanged(sanitizedPositionMs)
+        return true
     }
 
     fun setLoading(loading: Boolean) {
@@ -1538,6 +1727,21 @@ class VideoPlayerViewModel(
         return ContinuationSession(id = intent.id, intent = intent)
     }
 
+    /**
+     * 播完重新分发时复用片尾提前创建的同目标延续会话：提前弹的连播卡按 session id
+     * 幂等续接倒计时，若按新 intent 重开 session（id 是随机 UUID）会导致倒计时清零重数，
+     * 片尾提前量失效。目标或模式已变（如推荐池刷新/设置变更）则返回 null 走正常新建。
+     */
+    fun findReusableContinuationSession(
+        mode: AfterPlayMode,
+        target: PlaybackPreloadTarget
+    ): ContinuationSession? {
+        val identity = target.toPlayRequestIdentity() ?: return null
+        return continuationSessions.values.firstOrNull { entry ->
+            entry.mode == mode && entry.target.toPlayRequestIdentity() == identity
+        }?.let { ContinuationSession(id = it.id, intent = it) }
+    }
+
     fun clearPendingContinuation() {
         continuationSessions.clear()
         pendingContinuationIntentId = null
@@ -1545,16 +1749,21 @@ class VideoPlayerViewModel(
         AppLog.i(TAG, "continuation_cleared")
     }
 
-    fun playContinuation(sessionId: String) {
+    /**
+     * 执行连播切换。返回值=实际切到的目标视频（intent.video），供宿主登记
+     * sessionCoordinator.updateCurrentVideo——连播链路不经过手动切换的登记点，
+     * 缺了这步 detail 回调会以旧视频为 base 合并，评论区等仍指向上一个视频。
+     */
+    fun playContinuation(sessionId: String): VideoModel? {
         val intent = continuationSessions.remove(sessionId) ?: run {
             AppLog.w(TAG, "continuation_play_missing id=$sessionId")
-            return
+            return null
         }
         continuationSessions.clear()
         val identity = intent.target.toPlayRequestIdentity() ?: run {
             _error.value = appContext.getString(R.string.player_error_continuation_missing_id)
             AppLog.w(TAG, "continuation_play_failed id=$sessionId reason=invalid_identity")
-            return
+            return null
         }
         activePlaybackIntentId = intent.id
         pendingContinuationIntentId = intent.id
@@ -1572,6 +1781,7 @@ class VideoPlayerViewModel(
             message = "id=${intent.id} cid=${identity.cid} readyPreload=$hasReadyPreload runningPreload=$hasRunningPreload"
         )
         playContinuationIntent(intent, identity)
+        return intent.video
     }
 
     private fun playContinuationIntent(
@@ -1778,6 +1988,8 @@ class VideoPlayerViewModel(
             AppLog.i(TAG, "local_progress_skip no_identity bvid=$bvid cid=$currentCid")
             return
         }
+        // 看了几秒就退出的分P也要记下来（issue#190 3-3：下次从稿件级入口续播要回到这一 P）
+        PlaybackProgressStore.rememberWatchedPage(bvid, currentCid)
         val positionMs = PlayerInstancePool.attachedPlayerPositionMs()
             ?: _currentPosition.value
         if (positionMs < 5000L) {
@@ -1878,6 +2090,7 @@ class VideoPlayerViewModel(
         applySelectionSnapshot(selectionSnapshot)
         // 与 applyPreparedPlayback 同步维护无缝会话状态（切换编码/音轨重建后保持无缝能力）。
         currentSeamlessCatalog = rebuiltSeamlessCatalog
+        seamlessSourceAttached = rebuiltSeamlessCatalog != null
         if (rebuiltSeamlessCatalog != null) {
             currentSeamlessCodec = rebuiltSeamlessCatalog.initialCodec
             SeamlessQualitySelector.setTarget(
@@ -2049,6 +2262,8 @@ class VideoPlayerViewModel(
             fallbackBvid = currentBvid.orEmpty(),
             fallbackCid = currentCid
         )
+        // PGC 走的是会员/登录试看体系，与 UGC 充电专属无关，换到 PGC 时显式复位
+        isChargeExclusiveTrial = false
         _episodes.value = episodeItems
         _selectedEpisodeIndex.value = selectedIndex
         _relatedVideos.value = emptyList()
@@ -2153,7 +2368,27 @@ class VideoPlayerViewModel(
                     }
                 } == cached.selectionSnapshot.selectedCodec
             } ?: true
-            if (cachedPlayback != null && playerHasSameSource && codecStillMatchesRequest) {
+            // 画质档位校验：与上方编码校验同决策（issue#101 只修了编码这一半）。快照档位是上次
+            // prepare 时的值，若用户设置的默认画质已变（且该档在本视频可用），复用会把旧档位
+            // 顶掉新设置——放弃复用走重建。请求档位本视频没有时（上次已回落）不因此放弃，
+            // 重建后同样回落，复用无害。
+            val qualityStillMatchesRequest = cachedPlayback?.let { cached ->
+                val requested = requestedQualityId
+                val cachedQn = cached.selectionSnapshot.selectedQualityId
+                when {
+                    requested == null || requested <= 0 || cachedQn == requested -> true
+                    cached.selectionSnapshot.qualities.any { it.id == requested } -> {
+                        AppLog.w(
+                            TAG,
+                            "zero_overhead_reuse_quality_mismatch: cached=$cachedQn " +
+                                "requested=$requested — rebuild source"
+                        )
+                        false
+                    }
+                    else -> true
+                }
+            } ?: true
+            if (cachedPlayback != null && playerHasSameSource && codecStillMatchesRequest && qualityStillMatchesRequest) {
                 // 诊断：对照"请求身份"与"VM 缓存命中内容"，防止跨视频串台。
                 val cachedUri = catchingRequest {
                     cachedPlayback.mediaSource.mediaItem.localConfiguration?.uri?.toString()
@@ -2176,8 +2411,11 @@ class VideoPlayerViewModel(
                 currentPlayInfo = cachedPlayback.playInfo
                 // zero-overhead 复用：player 上仍挂着同一 MediaSource（可能是多清晰度 MPD），
                 // TrackSelection target 无人改动、保持用户上次选择的档位即可，这里只恢复 VM 侧目录状态。
+                // 缓存目录可能已被 fallback 换源时抹掉（invalidateCachedSeamlessCatalog），恢复为
+                // null 属预期——player 实际挂的已是单 representation 源，切档须走重建。
                 currentSeamlessCatalog = cachedPlayback.seamlessCatalog
                 currentSeamlessCodec = cachedPlayback.seamlessCatalog?.initialCodec
+                seamlessSourceAttached = cachedPlayback.seamlessCatalog != null
                 val playInfo = cachedPlayback.playInfo
                 val resumePositionMs = if (preferLastPlayTime && !isSteinsGateVideo && currentGraphVersion <= 0L) {
                     val cachedResume = VideoPlayerPlayInfoCache.get(
@@ -2218,6 +2456,7 @@ class VideoPlayerViewModel(
                     if (detailResponse.isSuccess && detailResponse.data != null) {
                         val detail = detailResponse.data
                         _videoInfo.value = detail
+                        isChargeExclusiveTrial = detail.view?.isUpowerExclusive == true && detail.view?.isUpowerPlay == false
                         currentAid = detail.view?.aid ?: currentAid
                         currentBvid = detail.view?.bvid?.takeIf { it.isNotBlank() } ?: currentBvid
                         val episodeItems = episodeCatalogBuilder.buildUgcEpisodes(detail)
@@ -2303,6 +2542,7 @@ class VideoPlayerViewModel(
                     if (detailResponse.isSuccess && detailResponse.data != null) {
                         val detail = detailResponse.data
                         _videoInfo.value = detail
+                        isChargeExclusiveTrial = detail.view?.isUpowerExclusive == true && detail.view?.isUpowerPlay == false
                         currentAid = detail.view?.aid ?: currentAid
                         currentBvid = detail.view?.bvid?.takeIf { it.isNotBlank() } ?: currentBvid
                         val episodeItems = episodeCatalogBuilder.buildUgcEpisodes(detail)
@@ -2381,6 +2621,7 @@ class VideoPlayerViewModel(
 
         val detail = detailResponse.data
         _videoInfo.value = detail
+        isChargeExclusiveTrial = detail.view?.isUpowerExclusive == true && detail.view?.isUpowerPlay == false
         currentAid = detail.view?.aid ?: currentAid
         currentBvid = detail.view?.bvid?.takeIf { it.isNotBlank() } ?: currentBvid
         isSteinsGateVideo = detail.view?.steinsGate == true
@@ -2402,6 +2643,8 @@ class VideoPlayerViewModel(
 
         val episodeItems = episodeCatalogBuilder.buildUgcEpisodes(detail)
         _episodes.value = episodeItems
+        // 目录标题诊断（issue#159 合集编辑标题 vs 投稿原标题）
+        AppLog.i(TAG, "episode_catalog ugc count=${episodeItems.size} titles=${episodeItems.take(4).joinToString("|") { it.title }}")
 
         // 分P/合集 选择：优先按 cid 精确匹配；cid 未指定（搜索/收藏夹等稿件级入口）时，
         // 先按 bvid/aid 把「点击的那个稿件」定位进合集目录——合集场景点谁播谁。
@@ -2414,7 +2657,23 @@ class VideoPlayerViewModel(
             (targetBvid != null && episode.bvid == targetBvid) ||
                 (targetAid != null && episode.aid == targetAid)
         var selectedIndex = if (currentCid > 0L) {
-            episodeItems.indexOfFirst { it.cid == currentCid }.takeIf { it >= 0 } ?: 0
+            episodeItems.indexOfFirst { it.cid == currentCid }.takeIf { it >= 0 }
+                ?: run {
+                    // 列表接口可能返回失效 cid（稿件重投稿后 cid 漂移，playurl -404）：
+                    // 先用 detail 权威 cid 再匹配，再退「点击稿件在目录中唯一命中」的兜底。
+                    // 多P稿件同 bvid 多集时不兜底（见上方公益广告防回归注释），仍落 index 0。
+                    AppLog.w(
+                        TAG,
+                        "episode_select cid miss fallback: requestCid=$currentCid " +
+                            "detailCid=${detail.view?.cid} requestBvid=$targetBvid"
+                    )
+                    episodeItems.indexOfFirst { it.cid == (detail.view?.cid ?: 0L) }
+                        .takeIf { it >= 0 }
+                        ?: episodeItems.indices
+                            .filter { idx -> matchesClickedArchive(episodeItems[idx]) }
+                            .singleOrNull()
+                        ?: 0
+                }
         } else {
             episodeItems.indexOfFirst(::matchesClickedArchive).takeIf { it >= 0 } ?: 0
         }
@@ -2758,8 +3017,8 @@ class VideoPlayerViewModel(
                 val vVoucher = response.vVoucher.trim()
                 if (vVoucher.isNotBlank()) {
                     if (!suppressUiSignals) {
-                        appSettings.putStringAsync("gaia_vgate_v_voucher", vVoucher)
-                        appSettings.putStringAsync("gaia_vgate_v_voucher_saved_at_ms", System.currentTimeMillis().toString())
+                        appSettings.putStringBlocking("gaia_vgate_v_voucher", vVoucher)
+                        appSettings.putStringBlocking("gaia_vgate_v_voucher_saved_at_ms", System.currentTimeMillis().toString())
                         _riskControlVVoucher.value = vVoucher
                         _error.value = appContext.getString(R.string.player_risk_control_requesting_verify)
                     }
@@ -2813,6 +3072,7 @@ class VideoPlayerViewModel(
         val startupTraceStartElapsedMs = currentStartupTraceStartElapsedMs
 
         return withContext(Dispatchers.Default) {
+            val sourceBuildStartMs = SystemClock.elapsedRealtime()
             val initialQualities = streamResolver.buildQualityList(initialPlayInfo)
             val resolvedQualityId = fallbackController.resolvePlayableQualityId(
                 requestedQualityId = effectiveRequestedQualityId,
@@ -2852,7 +3112,8 @@ class VideoPlayerViewModel(
 
                     val sessionExpiryMs = VideoPlayerUrlUtils.resolveSessionExpiryMs(firstRoute)
                     try {
-                        val sourceWithState = dashMediaSourceFactory.createMediaSourceWithCdnState(firstRoute)
+                        // 初次构建不重排：firstRoute 的候选在 resolveDashRoutePlan 里刚排过
+                        val sourceWithState = dashMediaSourceFactory.createMediaSourceWithCdnState(firstRoute, rerank = false)
                         dashMediaSource = sourceWithState.mediaSource
                         preparedCdnStates = sourceWithState.cdnFailoverStates
                         // 无缝优先：满足条件时把单档 Progressive+Merging 源替换为多清晰度 DASH MPD 源，
@@ -2910,6 +3171,13 @@ class VideoPlayerViewModel(
                 }
             }
 
+            // 媒源构建耗时（选流 + 候选排序 + MPD/DataSource 搭建）：这段串行卡在点击与 prepare
+            // 之间，是起播 blindSpot 的主要成分。峰米 4K 实测曾接近 1 秒。
+            AppLog.i(
+                TAG,
+                "playback_diag source_build elapsedMs=${SystemClock.elapsedRealtime() - sourceBuildStartMs} " +
+                    "dash=${dashMediaSource != null} seamless=${preparedSeamlessCatalog != null}"
+            )
             val progressiveSelection = if (dashMediaSource == null) {
                 streamResolver.buildMediaSource(
                     playInfo = initialPlayInfo,
@@ -2944,6 +3212,17 @@ class VideoPlayerViewModel(
                 localMs = localResumeMs,
                 serverMs = if (useServerResume) initialPlayInfo.lastPlayTime else 0L,
                 durationMs = initialPlayInfo.timeLength
+            )
+            // [诊断] issue#112：续播三源决策全景——entryMs 是会话级 pendingSeek（切集须为 0），
+            // localMs 本地 (bvid,cid) 键，serverMs 须 lastPlayCid==cid。任一源带旧集进度即当次跳时间戳。
+            AppLog.i(
+                TAG,
+                "resume_three_source cid=${identity.cid} bvid=${identity.bvid} epId=${identity.epId ?: 0L} " +
+                    "entryMs=$playbackPositionMs localMs=$localResumeMs " +
+                    "serverMs=${if (useServerResume) initialPlayInfo.lastPlayTime else 0L} " +
+                    "(lastPlayCid=${initialPlayInfo.lastPlayCid} lastPlayTime=${initialPlayInfo.lastPlayTime} " +
+                    "dur=${initialPlayInfo.timeLength}) preferLast=$effectivePreferLastPlayTime " +
+                    "replace=$replaceInPlace → raw=$rawResumePosition"
             )
 
             val shouldResume = (replaceInPlace && playbackPositionMs > 0L) ||
@@ -2985,12 +3264,18 @@ class VideoPlayerViewModel(
         com.mytvb.network.session.RequestSessionScope.requireCurrent(preparedPlayback.requestSession)
         clearPreloadedPlayback(cancelJob = false)
         currentPlayInfo = preparedPlayback.playInfo
+        // 官方片头片尾：预载命中的切集路径（片尾连播倒计时/抖音模式）直接消费
+        // requestPreparedPlayback 早先准备好的结果，不再经过它，而切集入口的
+        // resetOfficialClips 已经把预载阶段暂存的片段清空了。这里按真正挂源播放的
+        // 身份重新暂存，否则凡走预载进入的集永不装载官方片段、不跳片头片尾（issue#141）。
+        applyOfficialClips(preparedPlayback.identity.cid, preparedPlayback.playInfo)
         currentDashSession = preparedPlayback.dashSession
         currentCdnStates = preparedPlayback.cdnStates
         applySelectionSnapshot(preparedPlayback.selectionSnapshot)
         // 无缝会话状态：挂新源前重置 TrackSelection 目标，避免上一个视频的档位串到新视频。
         val seamlessCatalog = preparedPlayback.seamlessCatalog
         currentSeamlessCatalog = seamlessCatalog
+        seamlessSourceAttached = seamlessCatalog != null
         if (seamlessCatalog != null) {
             currentSeamlessCodec = seamlessCatalog.initialCodec
             SeamlessQualitySelector.setTarget(seamlessCatalog.initialQualityId, seamlessCatalog.initialCodec.id)
@@ -3026,7 +3311,17 @@ class VideoPlayerViewModel(
             continuationIntentId = preparedPlayback.continuationIntentId,
             startupTraceId = preparedPlayback.startupTraceId,
             startupTraceStartElapsedMs = preparedPlayback.startupTraceStartElapsedMs
-        ).also { armFirstFrameWatchdog(it) }
+        ).also {
+            // [诊断] issue#112：最终发射的起播 seek 值与身份
+            AppLog.i(
+                TAG,
+                "playback_request_emit cid=${preparedPlayback.identity.cid} bvid=${preparedPlayback.identity.bvid} " +
+                    "seek=${preparedPlayback.seekToStart}ms replace=${preparedPlayback.replaceInPlace} " +
+                    "resumeHint=${preparedPlayback.resumeHintPositionMs ?: 0L} " +
+                    "intentId=${preparedPlayback.playbackIntentId}"
+            )
+            armFirstFrameWatchdog(it)
+        }
         if (pendingContinuationIntentId == preparedPlayback.continuationIntentId) {
             pendingContinuationIntentId = null
         }
@@ -3228,27 +3523,83 @@ class VideoPlayerViewModel(
     fun handlePlaybackStall(positionMs: Long, stalledMs: Long): Boolean =
         fallbackController.handlePlaybackStall(positionMs, stalledMs)
 
+    /** 网络性卡顿救援（issue#114）：只换 CDN 不降画质。 */
+    fun handleNetworkStall(positionMs: Long, stalledMs: Long): Boolean =
+        fallbackController.handleNetworkStall(positionMs, stalledMs)
+
+    /**
+     * 起播零帧第二层救援（issue#196）：原地重建配额尽且首帧仍未出时，
+     * 换编码 → 降画质重建（每视频整条链最多 1 次），失败返回 false 由宿主提示兜底。
+     */
+    fun handleZeroFrameAfterRebuild(positionMs: Long): Boolean =
+        fallbackController.handleZeroFrameAfterRebuild(positionMs)
+
+    /** 当前播放会话是否已渲染过首帧；起播零帧救援（issue#196）据此区分起播盲区与中途停摆。 */
+    val playbackHasReachedFirstFrame: Boolean get() = hasReachedFirstFrame
+
+    /**
+     * 诊断：当前真正 open 过的流一览（v/a:host:码率），即救援链记账（FFT/BUFFERING/penalize）
+     * 会波及的范围。无缝目录挂载时 cdnStates 含全部档位，这里只列实际承载过数据的。
+     */
+    internal fun cdnOpenedHostsDesc(): String {
+        return currentCdnStates
+            .filter { it.hasOpened() }
+            .joinToString(prefix = "[", postfix = "]", separator = ", ") { state ->
+                val host = state.currentHostUrl()?.let(CdnProfile::extractHost) ?: "?"
+                "${if (state.isVideoStream) "v" else "a"}:$host:${state.streamBitrateBps / 1000}kbps"
+            }
+    }
+
+    /**
+     * 视频主承载流的 CDN state（供 CdnAdaptiveScheduler 的宿主快照采集）。
+     * 无缝目录挂载时 cdnStates 含全部档位：取"最近一次收到字节最晚"的已 open 视频流
+     *（= 当前真正承载画面的档位）。切档后旧档位的 state 仍排在前面但不再有 read，
+     * 调度器若盯着它，EWMA 冻结在切档前的值，会按旧码率误判甚至错标好节点。
+     * 按"最晚"而不是"最近窗口内"选：缓冲下满后二三十秒没有新字节是常态，窗口判断会误退回旧档位。
+     */
+    internal fun primaryVideoCdnState(): VideoPlayerCdnFailoverState? {
+        val videoStates = currentCdnStates.filter { it.isVideoStream }
+        return videoStates.filter { it.hasOpened() }.maxByOrNull { it.lastByteAtElapsedMs() }
+            ?: videoStates.firstOrNull()
+            ?: currentCdnStates.firstOrNull()
+    }
+
     /**
      * 双宿主 onPlaybackStateChanged 的 CDN 健康分回流：
      * READY 首次记成功(+25)；BUFFERING 只记播放中途的 rebuffer(-55)——
      * 起播阶段（未 READY 过）由首帧看门狗负责，seek 引起的缓冲不是线路的锅。
-     * 只归因到 video 主承载流的 state（states 首位），不给其余清晰度/音轨候选洗白。
-     * 同 host 的节流在 CdnHealthProfile 内部（30s 一条）。
+     * 只归因到 video 主承载流的 state，不给其余清晰度/音轨候选洗白。
+     * 同 host 的节流在 CdnProfile 内部（30s 一条）。
      */
     fun reportCdnPlaybackState(playbackState: Int, isSeeking: Boolean) {
+        val primaryVideoState = currentCdnStates.firstOrNull { it.isVideoStream }
+            ?: currentCdnStates.firstOrNull()
+        if (playbackState == Player.STATE_BUFFERING && cdnSessionReadyRecorded) {
+            // 诊断：播放中（READY 之后）的 BUFFERING 一律记一条，带原因线索——是否 seek、
+            // 距上次无缝切档多久、实时缓冲水位与加载状态、已 open 流的 host。三判据救援
+            // 不区分原因，卡顿归属（线路 / 切档 / 解码 / 调度器自身）靠这条与心跳对照判读。
+        val nowMs = SystemClock.elapsedRealtime()
+        AppLog.w(
+            "PlaybackCdn",
+            "cdn_diag rebuffer isSeeking=$isSeeking " +
+                "sinceSeamlessSwitchMs=" +
+                (if (lastSeamlessSwitchAtElapsedMs > 0L) nowMs - lastSeamlessSwitchAtElapsedMs else -1L) +
+                " player={${livePlaybackDiagProvider?.invoke()?.format() ?: "n/a"}} opened=${cdnOpenedHostsDesc()}"
+        )
+        }
         when (playbackState) {
             Player.STATE_READY -> {
                 disarmFirstFrameWatchdog()
                 if (cdnSessionReadyRecorded) return
                 cdnSessionReadyRecorded = true
-                currentCdnStates.firstOrNull()?.currentHostUrl()?.let { url ->
-                    CdnHealthProfile.recordEvent(url, CdnHealthProfile.CdnHealthEvent.READY)
+                primaryVideoState?.currentHostUrl()?.let { url ->
+                    CdnProfile.recordEvent(url, CdnProfile.CdnProfileEvent.READY)
                 }
             }
             Player.STATE_BUFFERING -> {
                 if (isSeeking || !cdnSessionReadyRecorded) return
-                currentCdnStates.firstOrNull()?.currentHostUrl()?.let { url ->
-                    CdnHealthProfile.recordEvent(url, CdnHealthProfile.CdnHealthEvent.BUFFERING)
+                primaryVideoState?.currentHostUrl()?.let { url ->
+                    CdnProfile.recordEvent(url, CdnProfile.CdnProfileEvent.BUFFERING)
                 }
             }
         }
@@ -3267,22 +3618,94 @@ class VideoPlayerViewModel(
     }
 
     /**
-     * 看门狗到点：优先取宿主实时位置。武装后 2.5s 内用户可能已主动 seek（新视频快进跳片头），
-     * 武装时刻快照（新视频=0）会把用户 seek 的位置整体作废——换线重建从 0 起播，表现为
-     * "调进度时视频突然从头开始"。实时位置 >0 时以实时为准，并带双值日志便于复现判别。
+     * 看门狗到点：先判因，再决定是否换线。
+     *
+     * 峰米实测教训：4K AV1 续播首帧要 2.6s（CDN 仅 195ms，解码出帧 2.2s），2.5s 一刀切
+     * 会把即将出帧的起播掐掉并换线重建，重建后又是 2.5s+，于是陷入"超时→重建→超时"
+     * 死循环（23 秒 7 次 prepare），还把每个换到的机房节点都记成首帧超时。所以到点时
+     * 若缓冲已够起播、或数据仍在到达，就不是线路问题：继续等，但有上限。
+     *
+     * 位置取宿主实时值优先：武装后 2.5s 内用户可能已主动 seek（新视频快进跳片头），
+     * 武装时刻快照（新视频=0）会把用户 seek 的位置整体作废——换线重建从 0 起播，
+     * 表现为"调进度时视频突然从头开始"。
      */
     private suspend fun fireFirstFrameWatchdogTimeout() {
+        val armedAtMs = SystemClock.elapsedRealtime()
         delay(FIRST_FRAME_WATCHDOG_TIMEOUT_MS)
-        val liveMs = livePlaybackPositionProvider?.invoke() ?: 0L
-        val resumePositionMs = if (liveMs > 0L) liveMs else armedWatchdogResumePositionMs
-        AppLog.w(
-            "PlaybackCdn",
-            "cdn_health first_frame_timeout watchdog fired armedMs=$armedWatchdogResumePositionMs " +
-                "liveMs=$liveMs resumeMs=$resumePositionMs cdnStates=${currentCdnStates.size}"
-        )
-        if (!fallbackController.handleFirstFrameTimeout(resumePositionMs)) {
-            // 换线与刷新都未派发（候选/重试耗尽）：放回原链，等 read 超时错误兜底。
-            AppLog.w("PlaybackCdn", "first_frame_timeout: no fallback dispatched, wait for error chain")
+        var deferrals = 0
+        val triage = StartupTriageState()
+        while (true) {
+            // READY 回调已 disarm 本 job，但协程取消是协作式的：到点瞬间可能与 READY 回调相邻
+            if (cdnSessionReadyRecorded) return
+            val diag = livePlaybackDiagProvider?.invoke()
+            val nowMs = SystemClock.elapsedRealtime()
+            val elapsedMs = nowMs - armedAtMs
+            val dataHealthy = triage.isDataHealthy(
+                diag = diag,
+                nowMs = nowMs,
+                hasRecentBytes = currentCdnStates.any { it.hasRecentBytes(FIRST_FRAME_DATA_FLOW_WINDOW_MS) }
+            )
+            if (elapsedMs < FIRST_FRAME_MAX_WAIT_MS && dataHealthy) {
+                deferrals += 1
+                AppLog.i(
+                    "PlaybackCdn",
+                    "cdn_diag first_frame_watchdog_deferred elapsedMs=$elapsedMs deferrals=$deferrals " +
+                        "bufferedAheadMs=${diag?.bufferedAheadMs ?: -1L} opened=${cdnOpenedHostsDesc()}"
+                )
+                delay(FIRST_FRAME_RECHECK_INTERVAL_MS)
+                continue
+            }
+            val liveMs = diag?.positionMs ?: 0L
+            val resumePositionMs = if (liveMs > 0L) liveMs else armedWatchdogResumePositionMs
+            AppLog.w(
+                "PlaybackCdn",
+                "cdn_health first_frame_timeout watchdog fired armedMs=$armedWatchdogResumePositionMs " +
+                    "liveMs=$liveMs resumeMs=$resumePositionMs cdnStates=${currentCdnStates.size} " +
+                    "elapsedMs=$elapsedMs deferrals=$deferrals dataHealthy=$dataHealthy " +
+                    "player={${diag?.format() ?: "n/a"}} opened=${cdnOpenedHostsDesc()}"
+            )
+            if (!fallbackController.handleFirstFrameTimeout(resumePositionMs, dataHealthy)) {
+                // 换线与刷新都未派发（候选/重试耗尽，或熔断）：放回原链，等 read 超时错误兜底。
+                AppLog.w("PlaybackCdn", "first_frame_timeout: no fallback dispatched, wait for error chain")
+            }
+            return
+        }
+    }
+
+    /**
+     * 首帧迟迟不出时的起播判因状态：记录上一次检查点的缓冲水位，用来算缓冲的增速。
+     *
+     * 判"数据侧是否正常"要三条一起看：
+     * - 缓冲前方已够起播 → 数据充足，是解码/初始化慢，换线无益；
+     * - 已 open 的流最近没有新字节 → 断粮，该换线；
+     * - 有字节在到、但两次检查之间缓冲增长不到实时的一半 → 慢而不断，等下去也攒不够起播量，
+     *   同样按线路问题处理。只看"字节在到"会让这种线路白等到上限。
+     *
+     * 纯逻辑，JVM 可单测。
+     */
+    internal class StartupTriageState {
+        private var lastAheadMs: Long = -1L
+        private var lastCheckAtMs: Long = -1L
+
+        fun isDataHealthy(
+            diag: PlaybackDiag?,
+            nowMs: Long,
+            hasRecentBytes: Boolean,
+            enoughBufferedMs: Long = FIRST_FRAME_ENOUGH_BUFFERED_MS
+        ): Boolean {
+            val aheadMs = diag?.bufferedAheadMs ?: -1L
+            val lastAhead = lastAheadMs
+            val lastCheckAt = lastCheckAtMs
+            lastAheadMs = aheadMs
+            lastCheckAtMs = nowMs
+            if (aheadMs >= enoughBufferedMs) return true
+            if (!hasRecentBytes) return false
+            if (aheadMs >= 0L && lastAhead >= 0L && lastCheckAt > 0L) {
+                val grewMs = aheadMs - lastAhead
+                val spanMs = nowMs - lastCheckAt
+                if (spanMs > 0L && grewMs * 2L < spanMs) return false
+            }
+            return true
         }
     }
 
@@ -3808,6 +4231,18 @@ class VideoPlayerViewModel(
             }
         }
         _sponsorSkipState.value = SponsorSkipUiState.Hidden
+    }
+
+    /**
+     * VM 销毁即摘除持有宿主 Activity 的回调：livePlaybackDiagProvider 与 danmakuController.onDmMaskReady
+     * 均由 Activity 以捕获 this 的 lambda 挂入，VM 被静态缓存链（cachedPlaybacks → mediaSource →
+     * DataSource.Factory）引用期间会把 Activity 连坐滞留（heap dump 实证泄漏）。
+     * cachedPlaybacks 本身是 companion 静态缓存（退出 2 分钟内重进秒开），有意跨实例保留，不在此清理。
+     */
+    override fun onCleared() {
+        livePlaybackDiagProvider = null
+        danmakuController.onDmMaskReady = null
+        super.onCleared()
     }
 }
 

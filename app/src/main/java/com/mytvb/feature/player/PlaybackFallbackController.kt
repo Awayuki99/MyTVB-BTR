@@ -89,6 +89,8 @@ internal class PlaybackFallbackController(
             cdnIndex: Int
         )
         fun onCdnStatesUpdated(states: List<VideoPlayerCdnFailoverState>)
+        /** 当前播放会话是否已出过首帧（READY 过）：在途的起播救援据此判断自己是否已经过时。 */
+        fun isFirstFrameRendered(): Boolean
 
         // ===== VM 私有方法转发 =====
         fun currentPlayRequestIdentity(): VmPlayRequestIdentity?
@@ -121,6 +123,44 @@ internal class PlaybackFallbackController(
         private const val TAG = "VideoPlayerViewModel"
         private const val MAX_FALLBACK_ATTEMPTS = 8
         private const val MAX_PLAYINFO_REFRESH_RETRY = 2
+        // 网络性卡顿救援上限（issue#114）：候选就 2~4 个，超过说明换谁都救不了
+        // （多半是出口带宽瓶颈），由 ProgressCoordinator 的 20s 冷却+60s 窗口自然平息。
+        // 不与 [MAX_FALLBACK_ATTEMPTS] 共池：网络救援不该挤占错误链的重建配额。
+        private const val MAX_NETWORK_RESCUE_PER_VIDEO = 4
+        // 首帧超时救援熔断：同一次观看意图内最多换线/刷新这么多次（切视频由 reset() 复位）
+        private const val MAX_FIRST_FRAME_RESCUES_PER_VIDEO = 2
+        // 起播零帧第二层救援配额（issue#196）：原地重建配额尽后整条第二层（换编码→降档）
+        // 每视频最多放行这么多次。换编码重建后 mediaItem 变化会重置第一层重建配额，若第二层
+        // 不设独立上限，换编码后仍零帧就会"重建×2→换编码"无限循环。
+        private const val MAX_ZERO_FRAME_RESCUES_PER_VIDEO = 1
+    }
+
+    /**
+     * 起播救援熔断器：同一次观看意图内，首帧超时触发的换线/刷新最多放行 [maxRescues] 次。
+     *
+     * 峰米实测：4K 续播首帧 2.6s 略超 2.5s 看门狗，每次换线重建后又是 2.5s+，于是
+     * "超时→换线→超时→刷新"连触发 6 次、23 秒内 7 次起播。连续多次救援都没换来首帧，
+     * 说明瓶颈不是换线能解决的，继续换线只会把已下载的数据和已初始化的解码器反复丢掉。
+     * 纯逻辑类，JVM 可直接单测。
+     */
+    internal class RescueCircuitBreaker(private val maxRescues: Int) {
+        private var rescues: Int = 0
+
+        /** 还剩名额则占用一个并返回 true；已用尽返回 false。 */
+        @Synchronized
+        fun tryAcquire(): Boolean {
+            if (rescues >= maxRescues) return false
+            rescues += 1
+            return true
+        }
+
+        @Synchronized
+        fun reset() {
+            rescues = 0
+        }
+
+        @Synchronized
+        fun count(): Int = rescues
     }
 
     /** 播放错误分类（原 VM 内私有 enum，随 classifyPlaybackError 迁入）。 */
@@ -137,6 +177,12 @@ internal class PlaybackFallbackController(
     private var lastPlaybackPositionMs: Long = 0L
     /** 已触发过降档重建的锁定画质，防止同档失败后反复重建。 */
     private val qualityStepdownAttemptedIds = linkedSetOf<Int>()
+    /** 本视频已触发的网络性卡顿救援次数。 */
+    private var networkRescueCount: Int = 0
+    /** 本视频已触发的起播零帧第二层救援次数（每视频整条链最多 1 次）。 */
+    private var zeroFrameRescueCount: Int = 0
+    /** 首帧超时救援熔断：连续多次换线都没换来首帧时停手，不再火上浇油。 */
+    private val firstFrameRescueBreaker = RescueCircuitBreaker(MAX_FIRST_FRAME_RESCUES_PER_VIDEO)
 
     // ===== 公开 API（供 ViewModel 调用） =====
 
@@ -157,11 +203,11 @@ internal class PlaybackFallbackController(
         // CDN 健康分：网络/未知类错误多半与线路相关，对当前 host 记一次播放错误
         // （DECODER 类是解码问题，不是 CDN 的锅，不记）。换线重建前记，
         // 让重建用的候选排序和下次播放都能避开该 host。
+        // 只记 hasOpened 的 state：无缝目录的 cdnStates 含全部档位，未用过的流不该背锅。
+        // 按 host 去重：视频/音频常落在同一 host，逐流记账会双倍扣分。
         if (errorType != PlaybackErrorType.DECODER) {
-            context.cdnStates.forEach { state ->
-                state.currentHostUrl()?.let { url ->
-                    CdnHealthProfile.recordEvent(url, CdnHealthProfile.CdnHealthEvent.PLAYBACK_ERROR)
-                }
+            context.cdnStates.openedHostUrls().forEach { url ->
+                CdnProfile.recordEvent(url, CdnProfile.CdnProfileEvent.PLAYBACK_ERROR)
             }
         }
 
@@ -201,10 +247,11 @@ internal class PlaybackFallbackController(
     /** 卡顿回调入口，返回是否已派发新 fallback。 */
     fun handlePlaybackStall(positionMs: Long, stalledMs: Long): Boolean {
         lastPlaybackPositionMs = positionMs.coerceAtLeast(0L)
-        // 卡顿降权：把当前正在用的 CDN host 记一条惩罚性 TTFB，让后续视频的 sortUrlsByLatency
-        // 把它排到 candidates 末尾，避免重复踩坑。借助 CdnLatencyProfile 的 5 条淘汰机制自动稀释，
-        // 一次卡顿不会判死刑。放在 fallback 重建之前，确保本次重建的 state 也是基于降权后的排序。
-        context.cdnStates.forEach { it.penalizeCurrentHost() }
+        // 卡顿降权：对当前正在用的 CDN host 开惩罚窗口，让后续排序把它压到 candidates 末尾，
+        // 避免重复踩坑。惩罚窗口自动过期，一次卡顿不会判死刑。放在 fallback 重建之前，
+        // 确保本次重建的 state 也是基于降权后的排序。
+        // 只罚 hasOpened 的 state，并按 host 去重：未用过的流（无缝目录其余档位）的 candidates[0] 是无辜 host。
+        context.cdnStates.openedHostUrls().forEach(CdnProfile::penalizeHost)
         val handled =
             trySwitchToAvc(lastPlaybackPositionMs, reason = "stall_${stalledMs}ms_prefer_avc") ||
                 tryNextCdnInCurrentCodec(lastPlaybackPositionMs, reason = "stall_${stalledMs}ms") ||
@@ -214,27 +261,151 @@ internal class PlaybackFallbackController(
     }
 
     /**
+     * 网络性卡顿救援入口（issue#114）：ProgressCoordinator 三判据（频次/累计/单次超时）
+     * 触发后到达这里。症状 = "卡 2 秒播几秒再卡" 的吞吐不足循环。
+     *
+     * 与 [handlePlaybackStall] 的关键差异：
+     * 1. **只换 CDN 不降画质**（用户约束）——不碰 [trySwitchToAvc]/[tryLowerQualityRebuild]，
+     *    网络问题换编码也救不了，降画质越权；
+     * 2. DASH 走同档重建换线：[tryDispatchDashPlaybackAttempt] 的签名去重会挡住同 route
+     *    重派，但换线恰恰需要同 route 重建——penalize 沉底当前 host 后
+     *    createMediaSourceWithCdnState 重排 candidates，重建即换 host。
+     * 计数由 [networkRescueCount] 独立管（不占 [MAX_FALLBACK_ATTEMPTS]），耗尽即停等冷却。
+     */
+    fun handleNetworkStall(positionMs: Long, stalledMs: Long): Boolean {
+        lastPlaybackPositionMs = positionMs.coerceAtLeast(0L)
+        // 双记账（只记 hasOpened 的 state 并按 host 去重，未用过的流不背锅——同 handlePlaybackStall 教训）：
+        // 健康分 BUFFERING 事件（有 30s 节流）+ TTFB 惩罚。DataSource 层的实测吞吐沉底
+        // 是主惩戒——它才是"喂不饱"的直接证据，坏事件计数口径压不住零报错的烂吞吐节点。
+        context.cdnStates.openedHostUrls().forEach { url ->
+            CdnProfile.recordEvent(url, CdnProfile.CdnProfileEvent.BUFFERING)
+            CdnProfile.penalizeHost(url)
+        }
+        if (networkRescueCount >= MAX_NETWORK_RESCUE_PER_VIDEO) {
+            AppLog.i(TAG, "network rescue exhausted count=$networkRescueCount, wait for cooldown window")
+            return false
+        }
+        networkRescueCount += 1
+        val dashSession = context.dashSession
+        return if (dashSession != null && context.useDashPlayback) {
+            rebuildDashRouteForNetworkRescue(positionMs, stalledMs) ||
+                tryRefreshPlayInfo(reason = "network_stall_${stalledMs}ms_refresh")
+        } else {
+            tryNextCdnInCurrentCodec(positionMs, reason = "network_stall_${stalledMs}ms") ||
+                tryRefreshPlayInfo(reason = "network_stall_${stalledMs}ms_refresh")
+        }
+    }
+
+    /**
+     * DASH 同档重建换线：与 [tryDispatchDashPlaybackAttempt] 的区别——跳过签名去重与
+     * fallbackAttemptCount 计数（网络救援有自己的 [networkRescueCount] 配额），fallbackRouteIndex
+     * 保持不动（同 codec 同画质，只换 CDN host）。
+     */
+    private fun rebuildDashRouteForNetworkRescue(positionMs: Long, stalledMs: Long): Boolean {
+        val session = context.dashSession ?: return false
+        val routePlan = session.routePlan ?: return false
+        val routeIndex = session.fallbackRouteIndex
+        val route = routePlan.routes.getOrNull(routeIndex) ?: return false
+        return try {
+            AppLog.i(
+                TAG,
+                "fallback:dash reason=network_stall_${stalledMs}ms route=$routeIndex " +
+                    "codec=${route.codec} rebuild=rotate_cdn"
+            )
+            val sourceWithState = dashMediaSourceFactory.createMediaSourceWithCdnState(route)
+            context.setSelectedCodec(route.codec)
+            context.onCdnStatesUpdated(sourceWithState.cdnFailoverStates)
+            context.onDashSessionUpdated(session.copy(
+                currentRoute = route,
+                actualCodec = route.codec
+            ))
+            context.clearError()
+            context.emitPlaybackRequest(VmPlaybackRequest(
+                mediaSource = sourceWithState.mediaSource,
+                aid = context.currentAid,
+                bvid = context.currentBvid,
+                cid = context.currentCid,
+                seekPositionMs = positionMs,
+                playWhenReady = true,
+                replaceInPlace = true,
+                durationMs = route.durationMs,
+                playbackIntentId = context.activePlaybackIntentId,
+                startupTraceId = context.startupTraceId,
+                startupTraceStartElapsedMs = context.startupTraceStartElapsedMs
+            ))
+            true
+        } catch (error: Exception) {
+            AppLog.e(TAG, "network rescue dash rebuild failed: ${error.message}", error)
+            false
+        }
+    }
+
+    /**
      * 首帧看门狗超时入口：起播阶段长期未出首帧。stall 检测只覆盖 READY 之后的卡顿，
      * 起播 BUFFERING 卡死原本要等 read 超时（约 15s）才走 onPlayerError 错误链，
      * 此处把救援提前到 2.5s。对当前 host 记 FIRST_FRAME_TIMEOUT 后立即换线：
      * 起播慢不该先切 AVC，优先同档换线，不行再刷新 playurl（签名去重与
      * [MAX_FALLBACK_ATTEMPTS] 上限照常生效）。两条路都失败则放回原链兜底。
+     *
+     * [dataHealthy]：看门狗到点时缓冲已够起播、或数据仍在到达（解码/初始化慢）。此时重建
+     * 的意义只剩重置解码器，不是线路的锅，不给当前 host 记首帧超时。
+     * 熔断：同一次观看意图最多救援 [MAX_FIRST_FRAME_RESCUES_PER_VIDEO] 次，用尽即停手。
      */
-    fun handleFirstFrameTimeout(positionMs: Long): Boolean {
+    fun handleFirstFrameTimeout(positionMs: Long, dataHealthy: Boolean = false): Boolean {
         lastPlaybackPositionMs = positionMs.coerceAtLeast(0L)
-        context.cdnStates.forEach { state ->
-            state.currentHostUrl()?.let { url ->
-                CdnHealthProfile.recordEvent(url, CdnHealthProfile.CdnHealthEvent.FIRST_FRAME_TIMEOUT)
+        if (!firstFrameRescueBreaker.tryAcquire()) {
+            AppLog.w(
+                TAG,
+                "first_frame_timeout rescue circuit open: max=$MAX_FIRST_FRAME_RESCUES_PER_VIDEO reached, " +
+                    "stop switching lines and wait for error chain"
+            )
+            return false
+        }
+        if (!dataHealthy) {
+            // 只记真正 open 过的流并按 host 去重：无缝目录挂载时 cdnStates=全部档位（S65 实测
+            // 19 个），真正在用的只有当前档位的视频+音频两个，全池记账把无辜 host 刷成负分
+            //（cn-sccd 系好节点被记 fft 的来源）；视频/音频同一 host 逐流记会扣两倍
+            //（峰米实测：一次首帧超时把同一节点连记两次 fft）。
+            context.cdnStates.openedHostUrls().forEach { url ->
+                CdnProfile.recordEvent(url, CdnProfile.CdnProfileEvent.FIRST_FRAME_TIMEOUT)
             }
         }
         return tryNextCdnInCurrentCodec(lastPlaybackPositionMs, reason = "first_frame_timeout") ||
-            tryRefreshPlayInfo(reason = "first_frame_timeout_refresh")
+            tryRefreshPlayInfo(
+                reason = "first_frame_timeout_refresh",
+                dropIfFirstFrameRendered = true
+            )
     }
 
-    /** 切集/重置入口：清空所有 fallback 状态（含降档去重记忆）。 */
+    /**
+     * 起播零帧第二层救援入口（issue#196）：READY 后视频零出帧、音频照常，第一层原地重建
+     * 解码器（VideoFrameStallDetector 每视频 2 次）用尽仍未出首帧时由宿主到达这里。
+     * 此时换编码 → 降画质重建是仅剩的自动手段；整条第二层每视频最多放行
+     * [MAX_ZERO_FRAME_RESCUES_PER_VIDEO] 次（独立配额，不占 [MAX_FALLBACK_ATTEMPTS] 与
+     * 首帧救援熔断），用尽后返回 false 由宿主维持原有提示兜底。
+     * 看门狗换线链（handleFirstFrameTimeout）与本入口并行独立、互不吞并。
+     */
+    fun handleZeroFrameAfterRebuild(positionMs: Long): Boolean {
+        lastPlaybackPositionMs = positionMs.coerceAtLeast(0L)
+        if (zeroFrameRescueCount >= MAX_ZERO_FRAME_RESCUES_PER_VIDEO) {
+            AppLog.w(
+                TAG,
+                "zero_frame rescue exhausted count=$zeroFrameRescueCount, keep hint-only"
+            )
+            return false
+        }
+        zeroFrameRescueCount += 1
+        return trySwitchCodec(lastPlaybackPositionMs, reason = "zero_frame_codec_switch") ||
+            tryLowerQualityRebuild()
+    }
+
+    /** 切集/重置入口：清空所有 fallback 状态（含降档去重记忆与首帧救援熔断）。 */
     fun reset() {
         resetAttemptState()
         qualityStepdownAttemptedIds.clear()
+        networkRescueCount = 0
+        zeroFrameRescueCount = 0
+        firstFrameRescueBreaker.reset()
     }
 
     /**
@@ -470,8 +641,15 @@ internal class PlaybackFallbackController(
     /**
      * 使用当前请求上下文重新加载播放 URL（经 [scope] 异步）。
      * 供 onGaiaVgateResult / tryRefreshPlayInfo 等回环路径调用。
+     *
+     * [dropIfFirstFrameRendered]：由首帧超时救援发起时置位——刷新在途期间首帧已经出来
+     * （上一轮换线重建刚好赶上了），这次重建就没有必要了，且回来会把正在播的再打断一次
+     *（峰米实测：首帧出来 46ms 后刷新结果到达，又重建了一轮）。
      */
-    fun loadPlayUrlWithCurrentContext(reason: String): Boolean {
+    fun loadPlayUrlWithCurrentContext(
+        reason: String,
+        dropIfFirstFrameRendered: Boolean = false
+    ): Boolean {
         val identity = context.currentPlayRequestIdentity() ?: return false
         val lockedQualityId = context.requestedQualityId ?: context.selectedQualityId ?: 80
         AppLog.i(
@@ -488,6 +666,10 @@ internal class PlaybackFallbackController(
                 playWhenReady = true,
                 qualityCandidates = qualityPolicy.buildCandidates(lockedQualityId)
             )
+            if (dropIfFirstFrameRendered && context.isFirstFrameRendered()) {
+                AppLog.i(TAG, "fallback:refresh dropped reason=$reason cause=first frame already rendered")
+                return@launch
+            }
             if (preparedPlayback != null) {
                 context.applyPreparedPlayback(
                     preparedPlayback = preparedPlayback,
@@ -609,12 +791,18 @@ internal class PlaybackFallbackController(
         return tryDispatchPlaybackAttempt(routeIndex, 0, positionMs, reason)
     }
 
-    private fun tryRefreshPlayInfo(reason: String): Boolean {
+    private fun tryRefreshPlayInfo(
+        reason: String,
+        dropIfFirstFrameRendered: Boolean = false
+    ): Boolean {
         if (playInfoRefreshRetryCount >= MAX_PLAYINFO_REFRESH_RETRY) {
             return false
         }
         playInfoRefreshRetryCount += 1
-        return loadPlayUrlWithCurrentContext(reason = reason)
+        return loadPlayUrlWithCurrentContext(
+            reason = reason,
+            dropIfFirstFrameRendered = dropIfFirstFrameRendered
+        )
     }
 
     private fun tryDispatchPlaybackAttempt(
