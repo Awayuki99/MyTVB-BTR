@@ -1,7 +1,7 @@
 {
   "version": "2.1.40.1",
   "apk": "MyTVB-BTR-v2.1.40.1.apk",
-  "notes": "應用程式更名為 MyTVB-BTR，方便與原版區分。\n啟動時與「檢查更新」都會從 Awayuki99/MyTVB 取得新版本。\n2.1.40 預覽版請先手動下載並覆蓋安裝本版，無須解除安裝。",
+  "notes": "應用程式更名為 MyTVB-BTR，方便與原版區分。\n啟動時與「檢查更新」都會從 Awayuki99/MyTVB-BTR 取得新版本。\n2.1.40 預覽版請先手動下載並覆蓋安裝本版，無須解除安裝。",
   "apk_mirrors": [
     "https://gh-proxy.com/",
     "https://ghfast.top/",

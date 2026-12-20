@@ -15,9 +15,9 @@
 
 ## 怎么用
 
-自 2.1.40.1 起，应用从 [Awayuki99/MyTVB](https://github.com/Awayuki99/MyTVB/releases/latest) 检查更新。2.1.40 预览版需手动覆盖安装一次。此后可在「设置 → 关于 → 检查更新」查找新版，也可在同一页开启启动检测更新。
+自 2.1.40.1 起，应用从 [Awayuki99/MyTVB-BTR](https://github.com/Awayuki99/MyTVB-BTR/releases/latest) 检查更新。2.1.40 预览版需手动覆盖安装一次。此后可在「设置 → 关于 → 检查更新」查找新版，也可在同一页开启启动检测更新。
 
-1. 到 [下载页面](https://github.com/Awayuki99/MyTVB/releases/latest) 下载 APK，安装到电视。
+1. 到 [下载页面](https://github.com/Awayuki99/MyTVB-BTR/releases/latest) 下载 APK，安装到电视。
 2. 打开“设置 → CDN 加速”，开启加速并选择适合自己的地区。
 3. 想查看效果，开启“Debug”，退出设置菜单后看播放画面右上角的信息。
 
