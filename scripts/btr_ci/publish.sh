@@ -13,10 +13,8 @@ git diff --exit-code "$GITHUB_SHA" "$REVISION" -- .github scripts/btr_ci
 git show "$REVISION:version.json" > "$assets/version.json"
 git show "$REVISION:RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"
 apk="MyTVB-BTR-v$VERSION.apk"
-src="MyTVB-BTR-$VERSION-source.zip"
 test "$(jq -er .version "$assets/version.json")" = "$VERSION"
 test "$(jq -er .apk "$assets/version.json")" = "$apk"
-git archive --format=zip --prefix="MyTVB-BTR-$VERSION/" -o "$assets/$src" "$REVISION"
 cp "$RUNNER_TEMP/signed/$apk" "$assets/$apk"
 printf '\nAPK SHA-256\n\n%s\n' "$(sha256sum "$assets/$apk" | cut -d' ' -f1)" >> "$RUNNER_TEMP/notes.md"
 if [[ "$CHECK_ONLY" == true ]]; then
@@ -36,7 +34,7 @@ if [[ -z "$draft" ]]; then
     -f target_commitish="$REVISION" -f name="MyTVB-BTR $VERSION" -F draft=true \
     -f body="$(cat "$RUNNER_TEMP/notes.md")" --jq '.id')
 fi
-for file in "$assets/"*; do
+for file in "$assets/$apk" "$assets/version.json"; do
   name=$(basename "$file")
   endpoint="repos/$GITHUB_REPOSITORY/releases/$draft/assets"
   old=$(gh api "$endpoint" | jq -r --arg n "$name" '.[] | select(.name == $n) | .id')

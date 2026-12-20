@@ -141,7 +141,7 @@ jobs:
         with:
           name: signed-apk
           path: ${{ runner.temp }}/signed
-      - name: Publish verified merge, APK, source ZIP and version.json
+      - name: Publish verified merge, APK and version.json
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           REVISION: ${{ needs.prepare.outputs.revision }}
