@@ -4,7 +4,7 @@
 
 在 [MyTVB](https://github.com/qianxuntudou-ops/MyTVB) 的基础上，为电视端加入参考 [BTR](https://github.com/MrTangLuyao/Bilibili-thread-ripper) 的多 CDN 加速功能，尝试减少视频加载等待和播放卡顿。
 
-## 單純因為MyTVB-Speed Boost作者沒有跟上上游，所以叫Codex幫我更新了一下
+## 單純因為[MyTVB-Speed Boost](https://github.com/nitansde/MyTVB-Speed-Boost) 作者沒有跟上上游，所以叫Codex幫我更新了一下
 
 ## 怎么用
 
