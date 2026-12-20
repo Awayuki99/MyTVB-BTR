@@ -1,6 +1,6 @@
 # MyTVB-BTR
 
-此源码基于 [MyTVB v2.1.40](https://github.com/qianxuntudou-ops/MyTVB/commit/c8bf3539d3393a64bb7dbc33ab8d65de7c9a0df7)，保留 Speed Boost v2.1.23 的加速和弹幕功能。构建与后续同步见 [SYNC.md](SYNC.md)。
+基于 [MyTVB](https://github.com/qianxuntudou-ops/MyTVB)，保留 [MyTVB-Speed Boost](https://github.com/nitansde/MyTVB-Speed-Boost) 的加速和弹幕功能。构建与后续同步见 [SYNC.md](SYNC.md)。
 
 在 [MyTVB](https://github.com/qianxuntudou-ops/MyTVB) 的基础上，为电视端加入参考 [BTR](https://github.com/MrTangLuyao/Bilibili-thread-ripper) 的多 CDN 加速功能，尝试减少视频加载等待和播放卡顿。
 
