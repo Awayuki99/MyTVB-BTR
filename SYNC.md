@@ -19,16 +19,27 @@
 
 測試 APK 位於 `app/build/outputs/apk/debug/app-debug.apk`。第一次建置會從網路下載相依套件。
 
-## 日後跟進原版
+## 自動跟進原版
 
-從本倉庫複製專案後，將原版加入為 upstream。請在乾淨的工作目錄執行下列 Git Bash 命令。
+[Sync MyTVB and release MyTVB-BTR](https://github.com/Awayuki99/MyTVB-BTR/actions/workflows/sync-btr.yml) 每 6 小時檢查一次 [MyTVB 最新正式版](https://github.com/qianxuntudou-ops/MyTVB/releases/latest)。排程為 UTC 00:23、06:23、12:23、18:23，實際啟動可能稍晚。沒有新版就結束。公開倉庫連續 60 天沒有活動時，[GitHub 會停用排程](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，可從 Actions 的工作流程頁重新啟用。
+
+- 原版標籤須符合 `v主版.次版.修訂` 且屬於上游 main 的歷史。分支加上第四段，例如原版 `v2.1.41` 對應 `2.1.41.1`。Android 版本代碼會遞增。
+- 先在暫存環境做三方合併，保留本倉庫的工作流程、更新來源及文件。檢查 BTR 接入位置，並執行播放器與更新測試。發現未解決的衝突或測試失敗時，請查看對應執行紀錄的摘要與錯誤訊息。
+- 建置工作沒有發行私鑰。簽署工作只使用本倉庫 main 的腳本及 `btr-signing` 環境中的 `BTR_ANDROID_KEYSTORE`，並驗證舊版憑證指紋、套件名稱、版本及四種 ABI。僅在確認合併來源可信後才應允許變更 main 上的工作流程與簽署腳本。
+- 驗證通過後才推送合併結果，將 APK、原始碼 ZIP 和 `version.json` 放入草稿。上傳雜湊相符後才設為 Latest，並再從公開下載連結驗證版本清單和 APK。推送後若上傳中斷，原版與 main 都沒有再變動時，可重新執行接續該次發布。
+
+手動執行請選 main。預設勾選 `check_only`，會完整測試、建置與簽署，但不推送、不發布。取消勾選則等同排程檢查。請勿將試跑的 APK 當成新版本發布。
+
+## 手動處理合併
+
+從本倉庫複製專案後，將原版加入為 upstream。請在乾淨的工作目錄執行下列 Git Bash 命令，並將範例標籤 v2.1.40 換成要合併的原版正式標籤。
 
 ```bash
 git clone https://github.com/Awayuki99/MyTVB-BTR.git MyTVB-local
 cd MyTVB-local
 git remote add upstream https://github.com/qianxuntudou-ops/MyTVB.git
-git fetch --no-tags upstream main
-git merge --no-commit --no-ff upstream/main
+git fetch --no-tags upstream refs/tags/v2.1.40
+git merge --no-commit --no-ff FETCH_HEAD
 ```
 
 完成合併前請確認以下項目。
