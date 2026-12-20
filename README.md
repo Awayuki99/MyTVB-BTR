@@ -1,4 +1,4 @@
-# MyTVB-Speed-Boost
+# MyTVB-BTR
 
 此源码基于 [MyTVB v2.1.40](https://github.com/qianxuntudou-ops/MyTVB/commit/c8bf3539d3393a64bb7dbc33ab8d65de7c9a0df7)，保留 Speed Boost v2.1.23 的加速和弹幕功能。构建与后续同步见 [SYNC.md](SYNC.md)。
 

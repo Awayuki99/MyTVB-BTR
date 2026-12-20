@@ -1,10 +1,10 @@
-# Speed Boost 更新與建置
+# MyTVB-BTR 更新與建置
 
 這份原始碼把 Speed Boost 的點播加速與彈幕設定移植到 [MyTVB v2.1.40](https://github.com/qianxuntudou-ops/MyTVB/commit/c8bf3539d3393a64bb7dbc33ab8d65de7c9a0df7)（versionCode 134）。分支來源為 [Speed Boost v2.1.23](https://github.com/nitansde/MyTVB-Speed-Boost/tree/v2.1.23)，ZIP 內 1,149 個檔案均與該標籤相符。
 
 ## 在電視上試用
 
-本分支使用獨立套件名稱 `com.mytvb.speedboost.preview`。如果已安裝 2.1.40 預覽版，請從 [Awayuki99/MyTVB 最新版](https://github.com/Awayuki99/MyTVB/releases/latest) 下載 APK，直接覆蓋安裝一次。無須解除安裝。原版 MyTVB 與其他套件的設定仍各自獨立。
+本分支使用獨立套件名稱 `com.mytvb.speedboost.preview`。安裝後在啟動器中顯示為 MyTVB-BTR。如果已安裝 2.1.40 預覽版，請從 [Awayuki99/MyTVB 最新版](https://github.com/Awayuki99/MyTVB/releases/latest) 下載 APK，直接覆蓋安裝一次。無須解除安裝。原版 MyTVB 與其他套件的設定仍各自獨立。
 
 從 2.1.40.1 起，在「設定 → 關於 → 檢查更新」可查詢本倉庫的最新版，也可在同一頁開啟「啟動檢測更新」。版本資料優先向 GitHub 查詢，網路不通時保留鏡像備援。預發行版不會成為 GitHub 的 Latest。
 

@@ -14,10 +14,10 @@ class ForkUpdateTest {
         assertEquals("https://api.github.com/repos/Awayuki99/MyTVB/releases/latest", ApkUpdater.RELEASE_API_URL)
 
         val release = ApkUpdater.parseVersionJson(
-            """{"version":"2.1.40.1","apk":"MyTVB-Speed-Boost-v2.1.40.1.apk"}"""
+            """{"version":"2.1.40.1","apk":"MyTVB-BTR-v2.1.40.1.apk"}"""
         )
         assertEquals("2.1.40.1", release.versionName)
-        assertEquals("$repo/releases/latest/download/MyTVB-Speed-Boost-v2.1.40.1.apk", release.apkUrl)
+        assertEquals("$repo/releases/latest/download/MyTVB-BTR-v2.1.40.1.apk", release.apkUrl)
     }
 
     @Test
