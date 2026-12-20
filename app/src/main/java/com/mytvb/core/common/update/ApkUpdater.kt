@@ -40,14 +40,14 @@ import kotlin.time.Duration.Companion.milliseconds
 
 object ApkUpdater {
 
-    private const val GITHUB_OWNER = "nitansde"
-    private const val GITHUB_REPO = "MyTVB-Speed-Boost"
-    private const val RELEASE_API_URL =
+    private const val GITHUB_OWNER = "Awayuki99"
+    private const val GITHUB_REPO = "MyTVB"
+    internal const val RELEASE_API_URL =
         "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
     /** release 附带的版本元数据文件名，与 APK 一起上传；内容见 AGENTS.md 版本升级流程 */
     private const val VERSION_JSON_NAME = "version.json"
-    private const val VERSION_JSON_URL =
+    internal const val VERSION_JSON_URL =
         "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest/download/$VERSION_JSON_NAME"
 
     /**
@@ -55,7 +55,7 @@ object ApkUpdater {
      * 二级容错数据源：release 附件漏传时（网页手动上传靠人脑记清单，v2.1.20 曾漏），
      * 仓库文件因走 git 提交几乎不可能漏，用它兜住检查链路，避免落回被限流的 API。
      */
-    private const val RAW_VERSION_JSON_URL =
+    internal const val RAW_VERSION_JSON_URL =
         "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/raw/main/$VERSION_JSON_NAME"
 
     /** 镜像站普遍校验/拒绝无 UA 或 okhttp UA 的请求，统一伪装浏览器 UA */
@@ -245,7 +245,8 @@ object ApkUpdater {
     }
 
     private suspend fun fetchVersionJsonViaCandidates(url: String, sourceLabel: String): ReleaseInfo? {
-        val candidates = downloadCandidates(url)
+        // 先向本仓库查询版本，避免镜像缓存延迟；直连失败时仍可通过镜像访问。
+        val candidates = listOf(url) + activeMirrors().map { it + url }
         for (candidate in candidates) {
             currentCoroutineContext().ensureActive()
             try {
@@ -275,7 +276,7 @@ object ApkUpdater {
         }
     }
 
-    private fun parseVersionJson(raw: String): ReleaseInfo {
+    internal fun parseVersionJson(raw: String): ReleaseInfo {
         val json = JSONObject(raw)
         val versionName = json.optString("version", "").trim().removePrefix("v")
         check(versionName.isNotBlank()) { "version.json version 为空" }

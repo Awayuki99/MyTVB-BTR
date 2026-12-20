@@ -1,7 +1,7 @@
 {
-  "version": "2.1.40",
-  "apk": "MyTVB-Speed-Boost-v2.1.40.apk",
-  "notes": "同步 MyTVB v2.1.40，保留多 CDN 加速、自动线程调节和播放诊断\n横屏和竖屏设置页均可进入「CDN 加速」，播放时也可切换\n保留四档弹幕密度和顶部留白，支持新版弹幕速度调节\n新增后台播放、网络收音机和自定义播放快捷键\n修复部分电视起播黑屏、稍后观看误播合集第一集等问题\n应用内检查更新改为查询 Speed Boost 发布页",
+  "version": "2.1.40.1",
+  "apk": "MyTVB-Speed-Boost-v2.1.40.1.apk",
+  "notes": "啟動時與「檢查更新」都會從 Awayuki99/MyTVB 取得新版本。\n2.1.40 預覽版請先手動下載並覆蓋安裝本版，無須解除安裝。",
   "apk_mirrors": [
     "https://gh-proxy.com/",
     "https://ghfast.top/",

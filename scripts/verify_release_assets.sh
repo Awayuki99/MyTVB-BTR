@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 发版后验证：确认 GitHub latest release 的 version.json 附件已上传且版本号与本地一致。
-# 走 App 检查更新同款链路（镜像优先+直连兜底），不查 api.github.com，不受匿名限流影响。
+# 走 App 检查更新同款链路（直连优先+镜像兜底），不查 api.github.com，不受匿名限流影响。
 #
 # 用法:
 #   bash scripts/verify_release_assets.sh               # 直连+镜像自动轮询
@@ -11,16 +11,20 @@ set -u
 cd "$(dirname "$0")/.."
 
 PROXY="${1:-${HTTPS_PROXY:-}}"
-REPO="nitansde/MyTVB-Speed-Boost"
+REPO="Awayuki99/MyTVB"
 URL="https://github.com/$REPO/releases/latest/download/version.json"
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
 # 与 ApkUpdater.DOWNLOAD_MIRRORS 保持一致
 CANDIDATES=(
-  "https://ghfast.top/$URL"
-  "https://gh.ddlc.top/$URL"
-  "https://ghproxy.net/$URL"
   "$URL"
+  "https://gh-proxy.com/$URL"
+  "https://ghfast.top/$URL"
+  "https://gh.monlor.com/$URL"
+  "https://gh-proxy.cc/$URL"
+  "https://ghproxy.net/$URL"
+  "https://gh.ddlc.top/$URL"
+  "https://github.boki.moe/$URL"
 )
 
 proxy_args=()
@@ -28,8 +32,9 @@ proxy_args=()
 
 # 本地期望版本(仓库根 version.json,发版时应已更新)
 local_version=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' version.json 2>/dev/null | head -1 | sed 's/.*"\([0-9][0-9.]*\)"/\1/')
-if [ -z "$local_version" ]; then
-  echo "FAIL: 本地 version.json 缺失或没有 version 字段"
+local_apk=$(grep -o '"apk"[[:space:]]*:[[:space:]]*"[^"]*"' version.json | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/')
+if [ -z "$local_version" ] || [ -z "$local_apk" ]; then
+  echo "FAIL: 本地 version.json 缺失或缺少 version 或 apk 字段"
   exit 1
 fi
 
@@ -59,6 +64,11 @@ echo "线上 version.json: v$remote_version  apk=$remote_apk"
 
 if [ "$remote_version" != "$local_version" ]; then
   echo "FAIL: 版本不一致(本地 v$local_version vs 线上 v$remote_version) —— Release 尚未发布为最新版或附件是旧的"
+  exit 1
+fi
+
+if [ "$remote_apk" != "$local_apk" ]; then
+  echo "FAIL: APK 文件名不一致（本地 $local_apk，线上 $remote_apk）"
   exit 1
 fi
 
