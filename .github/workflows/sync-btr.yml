@@ -1,0 +1,146 @@
+name: Sync MyTVB and release MyTVB-BTR
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      check_only:
+        type: boolean
+        description: Build, test and verify signing without pushing or publishing
+        default: true
+
+permissions:
+  contents: read
+concurrency:
+  group: btr-upstream-release
+  cancel-in-progress: false
+env:
+  CHECK_ONLY: ${{ inputs.check_only || false }}
+
+jobs:
+  prepare:
+    if: github.repository == 'Awayuki99/MyTVB-BTR' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.sync.outputs.revision }}
+      version: ${{ steps.sync.outputs.version }}
+      code: ${{ steps.sync.outputs.code }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: sync
+        name: Merge the latest stable upstream tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 scripts/btr_ci/prepare.py
+      - if: steps.sync.outputs.revision != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.revision != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      REVISION: ${{ needs.prepare.outputs.revision }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Check out the exact candidate
+        run: |
+          if [[ "$REVISION" != "$GITHUB_SHA" ]]; then
+            git fetch --no-tags "$RUNNER_TEMP/candidate/update.bundle" refs/heads/btr-candidate
+            test "$(git rev-parse FETCH_HEAD)" = "$REVISION"
+            git checkout --detach "$REVISION"
+          fi
+          test "$(git rev-parse HEAD)" = "$REVISION"
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;25.1.8937393" "cmake;3.22.1"
+      - name: Verify player, BTR and update tests
+        run: |
+          bash ./gradlew :app:testDebugUnitTest --tests 'com.mytvb.feature.player.*' --tests 'com.mytvb.core.common.update.*' --max-workers=3
+          python3 scripts/btr_ci/check_tests.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build release without access to the distribution key
+        run: |
+          bash ./gradlew :app:assembleRelease -PextraAbis=x86,x86_64 --max-workers=3 '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8'
+          git diff --exit-code
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: btr-signing
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/btr_ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: build-apk
+          path: ${{ runner.temp }}/apk
+      - run: sdkmanager "build-tools;35.0.0"
+      - name: Sign and verify upgrade compatibility
+        run: bash scripts/btr_ci/sign.sh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CODE: ${{ needs.prepare.outputs.code }}
+          BTR_ANDROID_KEYSTORE: ${{ secrets.BTR_ANDROID_KEYSTORE }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-apk
+          path: ${{ runner.temp }}/signed/*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [prepare, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-apk
+          path: ${{ runner.temp }}/signed
+      - name: Publish verified merge, APK, source ZIP and version.json
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/btr_ci/publish.sh
